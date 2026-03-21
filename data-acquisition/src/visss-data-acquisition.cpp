@@ -115,6 +115,9 @@ const char *params =
 
 // ====================================
 
+std::atomic<bool> global_error{false};  // definition + init
+
+
 /**
  * @brief Global pointer to latest buffer
  */
@@ -722,7 +725,7 @@ void *ImageCaptureThread(void *context) {
       }
 
       // See if a sequence in progress needs to be stopped here.
-      if (global_error ||
+      if (global_error.load(std::memory_order_acquire) ||
           ((!captureContext->enable_sequence) && (sequence_init == 1))) {
         // GEVBUFFILE_Close( seqFP, sequence_count );
         std::cout << "INFO | " << get_timestamp() << " | Complete sequence has "
@@ -739,7 +742,7 @@ void *ImageCaptureThread(void *context) {
       }
 #endif
 
-      if (global_error) {
+      if (global_error.load(std::memory_order_acquire)) {
         captureContext->enable_sequence = 0;
         captureContext->exit = 1;
         std::cerr << "FATAL ERROR | " << get_timestamp()
@@ -1384,7 +1387,7 @@ int main(int argc, char *argv[]) {
     // std::cout << "INFO | " << get_timestamp() << "| applied configuration
     // written to: " << config_out << std::endl;
 
-    if ((not global_error) && (error_count == 0)) {
+    if ((not global_error.load(std::memory_order_acquire)) && (error_count == 0)) {
       GEV_CAMERA_OPTIONS camOptions = {0};
 
       // Get the low part of the MAC address (use it as part of a unique file

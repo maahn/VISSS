@@ -73,6 +73,7 @@ const char *params =
     "{ @videofile        | <none>            | video input file }";
 
 // ====================================
+std::atomic<bool> global_error{false};  // definition + init
 
 /**
  * @brief Get a character from standard input
@@ -295,7 +296,7 @@ void *ImageCaptureThread(void *context) {
       }
 
       // See if a sequence in progress needs to be stopped here.
-      if (global_error ||
+      if (global_error.load(std::memory_order_acquire) ||
           ((!captureContext->enable_sequence) && (sequence_init == 1))) {
         std::cout << "STATUS | " << get_timestamp()
                   << " | Complete sequence has " << sequence_count << "frames"
@@ -304,7 +305,7 @@ void *ImageCaptureThread(void *context) {
         sequence_init = 0;
       }
 
-      if (global_error) {
+      if (global_error.load(std::memory_order_acquire)) {
         captureContext->enable_sequence = 0;
         captureContext->exit = 1;
         std::cerr << "FATAL ERROR | " << get_timestamp()
@@ -564,7 +565,7 @@ int main(int argc, char **argv) {
   sigIntHandler_null.sa_flags = 0;
   sigaction(SIGALRM, &sigIntHandler_null, NULL);
 
-  while (!(global_error) && (!done)) {
+  while (!(global_error.load(std::memory_order_acquire)) && (!done)) {
     alarm(1);
     c = GetKey();
 

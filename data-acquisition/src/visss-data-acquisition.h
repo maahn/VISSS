@@ -107,7 +107,7 @@ int max_n_timeouts = 30;
 /**
  * @brief Global error flag
  */
-bool global_error = false;
+ extern std::atomic<bool> global_error;
 /**
  * @brief Done flag
  */
