@@ -175,6 +175,28 @@ or
 lsgev
 ```
 
+Then make the DHCP server survive a crash and the known boot race (it used to start before the camera NIC had its IP address and die with "Not configured to listen on any interfaces"):
+```bash
+sudo mkdir -p /etc/systemd/system/isc-dhcp-server.service.d
+sudo cp ~/VISSS/scripts/services/isc-dhcp-server.service.d/visss.conf /etc/systemd/system/isc-dhcp-server.service.d/
+sudo systemctl daemon-reload
+```
+Note: step 2 of "VISSS Software Setup" / "System Services" copies `scripts/services/*` with `cp`, which does **not** copy the `isc-dhcp-server.service.d` directory - that is why the drop-in is installed separately here.
+
+Also recommend long leases in `/etc/dhcp/dhcpd.conf`, so a short DHCP outage does no harm (a camera that fails to renew keeps using its address for the lease duration):
+```
+default-lease-time 604800;   # 7 days
+max-lease-time 2592000;      # 30 days
+```
+and optionally give the cameras fixed addresses (per camera MAC, outside the `range` above):
+```
+host camera1 {
+  hardware ethernet 00:01:0d:c5:59:c6;
+  fixed-address 192.168.100.10;
+}
+```
+Restart the service after touching the config (see above). `dnsmasq` is a lighter possible future replacement for `isc-dhcp-server` (single package, config in one file, also serves DNS); not used for now - the health check treats all three of `isc-dhcp-server`, `dnsmasq` and `kea-dhcp4-server` as candidates.
+
 ## VISSS Software Setup
 
 1. Clone repositories:
@@ -230,6 +252,37 @@ user-session=mate
 ### Timezone
 ```bash
 sudo timedatectl set-timezone UTC
+```
+
+### Journald Log Retention
+Keep logs persistent going back a full year without filling up `/`. journald deletes archived files as soon as *either* the age or the size limit is exceeded, so `SystemMaxUse` must be large enough to hold the desired time span. At typical log rates (~230 MB/day) one year is ~86 GB.
+
+1. Create a drop-in config:
+```bash
+sudo install -d /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/90-retention.conf <<'EOF'
+[Journal]
+Storage=persistent
+# keep entries up to 1 year (use 6month to save disk space)
+MaxRetentionSec=1year
+# hard cap so / can never fill up: ~86 GB corresponds to 12 months
+SystemMaxUse=100G
+# never leave less free space on / than this
+SystemKeepFree=30G
+# keep archive files small so pruning happens in fine-grained chunks
+SystemMaxFileSize=256M
+EOF
+```
+
+2. Restart journald:
+```bash
+sudo systemctl restart systemd-journald
+```
+
+3. Verify the effective configuration and disk usage:
+```bash
+systemd-analyze cat-config systemd/journald.conf | grep -E 'Storage|MaxRetentionSec|SystemMaxUse|SystemKeepFree|SystemMaxFileSize'
+journalctl --disk-usage
 ```
 
 ### RAID Setup (if needed)
@@ -299,6 +352,25 @@ Open browser at http://localhost:8384/.
 ```bash
 ln -s /home/visss/visss_config/visss2/VISSS_INTERFACES.env VISSS_INTERFACES.env
 ```
+In the deployment YAML (the file `configFile` in `/home/visss/.visss.yaml` points to), add the
+optional health-check keys:
+```
+# top level, optional, default 10000
+ptpMaxOffsetNs: 10000
+camera:
+  - name: leader
+    interface: LEADER_NIC_VISSS # variable name from VISSS_INTERFACES.env (preferred) or plain NIC name
+    nicSpeed: 5000              # Mb/s, optional; e.g. 1000 on visss1 (1G interface)
+```
+Write the env **variable name** in `interface`, so NIC names are defined only in
+`VISSS_INTERFACES.env` (a plain NIC name like `enp4s0` also works — the health check and the
+launcher resolve it through `resolve_interface()`, and a name that is not a variable in the env
+file is used as-is with a warning). `nicSpeed` is checked by the health check only; a camera
+without `interface`+`nicSpeed` is not speed-checked. Teledyne: `interface` is passed to the
+program as before, resolved to the actual NIC first. Emergent: `interface`/`nicSpeed` are used
+only by the health check, never passed to the Emergent program. Note that the health check
+follows whichever YAML the GUI currently has loaded (it re-reads `configFile` on every run).
+(See `scripts/VISSS_INTERFACES.visss3.template` for the env file.)
 
 2. Install services:
 ```bash
@@ -312,6 +384,9 @@ sudo systemctl enable --now visss_ptp_master@FOLLOWER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@FOLLOWER_NIC_VISSS
 ```
+The units give each ptp4l instance its own control socket (`/var/run/ptp4l_<UNIT>`,
+`--uds_address`/phc2sys `-z`) - several ptp4l instances sharing the default `/var/run/ptp4l`
+meant the last one started won and `phc2sys -w` could gate on the wrong instance.
 3. b Enable services for leader only computer:
 ```bash
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
@@ -324,7 +399,8 @@ sudo systemctl status visss_sync_systemclock_to@LEADER_NIC_INTERNET
 sudo systemctl status visss_ptp_master@LEADER_NIC_VISSS
 sudo systemctl status visss_ptp_master@LEADER_NIC_INTERNET
 ```
-for 5G cameras runs every minute
+for 5G cameras only, runs every minute - do **not** enable this on machines with a 1G camera
+NIC (e.g. visss1); their speed is covered by the health check through `nicSpeed: 1000`
 ```bash
 sudo systemctl enable --now visss_check-5gbit@LEADER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@LEADER_NIC_VISSS.service
@@ -343,15 +419,26 @@ sudo systemctl status visss_sync_nic_clock_to@FOLLOWER_NIC_VISSS
 sudo systemctl status visss_sync_nic_clock_to_systemclock
 ```
 
-make sure chrony and ntp are not running
-```bash
-ps -ef | grep -E 'chronyd|ntpd|timesyncd'
-```
-for 5G cameras runs every minute
+for 5G cameras only, runs every minute - do **not** enable this on machines with a 1G camera
+NIC (e.g. visss1); their speed is covered by the health check through `nicSpeed: 1000`
 ```bash
 sudo systemctl enable --now visss_check-5gbit@FOLLOWER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@FOLLOWER_NIC_VISSS.service
 ```
+
+make sure chrony and ntp are not running
+```bash
+ps -ef | grep -E 'chronyd|ntpd|timesyncd'
+```
+
+4. Enable the health monitor (DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the DHCP/NIC/PTP status fields:
+```bash
+sudo cp -v ~/VISSS/scripts/services/visss_health.service ~/VISSS/scripts/services/visss_health.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now visss_health.timer
+cat /run/visss/health.json
+```
+Note: the `cp` in step 2 does not copy the `isc-dhcp-server.service.d` drop-in directory - install it as described in the "DHCP Server" section above.
 
 You get better logs without beeing sudo with
 ```bash
@@ -360,6 +447,23 @@ sudo usermod -aG systemd-journal,adm $USER
 
 
 ## Additional Setup
+
+### Follower Data Mount (optional)
+Mount the follower computer's `/data` under `/dataFollower` via sshfs (survives reboots,
+mounts on first access, reconnects when the follower restarts):
+```bash
+sudo apt install sshfs
+sudo mkdir -p /dataFollower
+sudo ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519_follower_data -C "visss01:/dataFollower mount key"
+# authorize the key on the follower, restricted to this mount from this machine
+ssh visss@<follower> 'echo "restrict,from=\"$(hostname -I | awk "{print \$1}")\" $(sudo cat /root/.ssh/id_ed25519_follower_data.pub)" >> ~/.ssh/authorized_keys'
+```
+`/root/.ssh/config` (HostName `<follower>` IP, `User visss`, `IdentityFile
+/root/.ssh/id_ed25519_follower_data`, `IdentitiesOnly yes`), `<follower>` in `/etc/hosts`,
+then install `scripts/services/dataFollower.mount` + `dataFollower.automount` (see the
+comments in the unit files) and `sudo systemctl enable --now dataFollower.automount`.
+Files appear owned by the local `visss` user (`uid=1000,gid=1000`). Enable the **automount**
+unit, not the mount unit, so boot never blocks while the follower is down.
 
 ### VPN Configuration (Deprecated)
 1. Create polkit file:

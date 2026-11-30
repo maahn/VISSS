@@ -1,0 +1,9 @@
+[Unit]
+Description=VISSS health check (DHCP, NIC speed, PTP)
+
+[Service]
+Type=oneshot
+RuntimeDirectory=visss
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/python3 /home/visss/VISSS/scripts/visss_health.py
