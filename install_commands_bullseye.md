@@ -448,6 +448,23 @@ sudo usermod -aG systemd-journal,adm $USER
 
 ## Additional Setup
 
+### Follower Data Mount (optional)
+Mount the follower computer's `/data` under `/dataFollower` via sshfs (survives reboots,
+mounts on first access, reconnects when the follower restarts):
+```bash
+sudo apt install sshfs
+sudo mkdir -p /dataFollower
+sudo ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519_follower_data -C "visss01:/dataFollower mount key"
+# authorize the key on the follower, restricted to this mount from this machine
+ssh visss@<follower> 'echo "restrict,from=\"$(hostname -I | awk "{print \$1}")\" $(sudo cat /root/.ssh/id_ed25519_follower_data.pub)" >> ~/.ssh/authorized_keys'
+```
+`/root/.ssh/config` (HostName `<follower>` IP, `User visss`, `IdentityFile
+/root/.ssh/id_ed25519_follower_data`, `IdentitiesOnly yes`), `<follower>` in `/etc/hosts`,
+then install `scripts/services/dataFollower.mount` + `dataFollower.automount` (see the
+comments in the unit files) and `sudo systemctl enable --now dataFollower.automount`.
+Files appear owned by the local `visss` user (`uid=1000,gid=1000`). Enable the **automount**
+unit, not the mount unit, so boot never blocks while the follower is down.
+
 ### VPN Configuration (Deprecated)
 1. Create polkit file:
 ```bash
