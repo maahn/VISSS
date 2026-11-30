@@ -254,6 +254,37 @@ user-session=mate
 sudo timedatectl set-timezone UTC
 ```
 
+### Journald Log Retention
+Keep logs persistent going back a full year without filling up `/`. journald deletes archived files as soon as *either* the age or the size limit is exceeded, so `SystemMaxUse` must be large enough to hold the desired time span. At typical log rates (~230 MB/day) one year is ~86 GB.
+
+1. Create a drop-in config:
+```bash
+sudo install -d /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/90-retention.conf <<'EOF'
+[Journal]
+Storage=persistent
+# keep entries up to 1 year (use 6month to save disk space)
+MaxRetentionSec=1year
+# hard cap so / can never fill up: ~86 GB corresponds to 12 months
+SystemMaxUse=100G
+# never leave less free space on / than this
+SystemKeepFree=30G
+# keep archive files small so pruning happens in fine-grained chunks
+SystemMaxFileSize=256M
+EOF
+```
+
+2. Restart journald:
+```bash
+sudo systemctl restart systemd-journald
+```
+
+3. Verify the effective configuration and disk usage:
+```bash
+systemd-analyze cat-config systemd/journald.conf | grep -E 'Storage|MaxRetentionSec|SystemMaxUse|SystemKeepFree|SystemMaxFileSize'
+journalctl --disk-usage
+```
+
 ### RAID Setup (if needed)
 1. Create RAID:
 ```bash
