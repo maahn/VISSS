@@ -321,16 +321,25 @@ Open browser at http://localhost:8384/.
 ```bash
 ln -s /home/visss/visss_config/visss2/VISSS_INTERFACES.env VISSS_INTERFACES.env
 ```
-Optionally add the health-check keys to the env file (NICs without a `*_SPEED` key are not
-speed-checked; the offset limit defaults to 10000 ns):
+In the deployment YAML (the file `configFile` in `/home/visss/.visss.yaml` points to), add the
+optional health-check keys:
 ```
-# expected link speed in Mb/s; NICs without this key are not checked
-LEADER_NIC_VISSS_SPEED=5000
-FOLLOWER_NIC_VISSS_SPEED=5000
-# PTP offset limit in ns (default 10000)
-VISSS_PTP_MAX_OFFSET_NS=10000
+# top level, optional, default 10000
+ptpMaxOffsetNs: 10000
+camera:
+  - name: leader
+    interface: LEADER_NIC_VISSS # variable name from VISSS_INTERFACES.env (preferred) or plain NIC name
+    nicSpeed: 5000              # Mb/s, optional; e.g. 1000 on visss1 (1G interface)
 ```
-(See `scripts/VISSS_INTERFACES.visss3.template`.)
+Write the env **variable name** in `interface`, so NIC names are defined only in
+`VISSS_INTERFACES.env` (a plain NIC name like `enp4s0` also works — the health check and the
+launcher resolve it through `resolve_interface()`, and a name that is not a variable in the env
+file is used as-is with a warning). `nicSpeed` is checked by the health check only; a camera
+without `interface`+`nicSpeed` is not speed-checked. Teledyne: `interface` is passed to the
+program as before, resolved to the actual NIC first. Emergent: `interface`/`nicSpeed` are used
+only by the health check, never passed to the Emergent program. Note that the health check
+follows whichever YAML the GUI currently has loaded (it re-reads `configFile` on every run).
+(See `scripts/VISSS_INTERFACES.visss3.template` for the env file.)
 
 2. Install services:
 ```bash
@@ -344,6 +353,9 @@ sudo systemctl enable --now visss_ptp_master@FOLLOWER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@FOLLOWER_NIC_VISSS
 ```
+The units give each ptp4l instance its own control socket (`/var/run/ptp4l_<UNIT>`,
+`--uds_address`/phc2sys `-z`) - several ptp4l instances sharing the default `/var/run/ptp4l`
+meant the last one started won and `phc2sys -w` could gate on the wrong instance.
 3. b Enable services for leader only computer:
 ```bash
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
@@ -356,7 +368,8 @@ sudo systemctl status visss_sync_systemclock_to@LEADER_NIC_INTERNET
 sudo systemctl status visss_ptp_master@LEADER_NIC_VISSS
 sudo systemctl status visss_ptp_master@LEADER_NIC_INTERNET
 ```
-for 5G cameras runs every minute
+for 5G cameras only, runs every minute - do **not** enable this on machines with a 1G camera
+NIC (e.g. visss1); their speed is covered by the health check through `nicSpeed: 1000`
 ```bash
 sudo systemctl enable --now visss_check-5gbit@LEADER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@LEADER_NIC_VISSS.service
@@ -375,7 +388,8 @@ sudo systemctl status visss_sync_nic_clock_to@FOLLOWER_NIC_VISSS
 sudo systemctl status visss_sync_nic_clock_to_systemclock
 ```
 
-for 5G cameras runs every minute
+for 5G cameras only, runs every minute - do **not** enable this on machines with a 1G camera
+NIC (e.g. visss1); their speed is covered by the health check through `nicSpeed: 1000`
 ```bash
 sudo systemctl enable --now visss_check-5gbit@FOLLOWER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@FOLLOWER_NIC_VISSS.service

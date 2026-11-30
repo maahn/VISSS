@@ -197,8 +197,9 @@ DHCP/NIC/PTP status fields (green = ok, red = failed, gray = not configured). Th
 camera NICs (e.g. microVISSS's `enp129s0f0np0`, Mellanox-style naming) are a different chipset
 from the Teledyne machines' Intel ixgbe 5G setup - their supported link speeds were not verifiable
 from this session's machine, so do **not** blindly enable the 5G check (`visss_check-5gbit@*.timer`)
-on them; if you want their speed checked, set the expected speed with a `<ROLE>_NIC_*_SPEED` key
-in `VISSS_INTERFACES.env` (see the bullseye doc) instead.
+on them; if you want their speed checked, add `nicSpeed: <Mb/s>` to the camera entry in the
+deployment YAML instead (see the bullseye doc), optionally with `interface:` (health-check only,
+never passed to the Emergent program).
 
 DHCP on the Teledyne machines: `isc-dhcp-server` (the visss01/visss2 leader box serves the
 camera at 192.168.100.10 on its VISSS NIC). The EVT box's DHCP setup could not be inspected from
