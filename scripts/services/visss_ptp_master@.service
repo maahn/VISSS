@@ -4,7 +4,10 @@ After=network.target
 
 [Service]
 EnvironmentFile=/home/visss/VISSS_INTERFACES.env
-ExecStart=/usr/sbin/ptp4l -i $%i -m --tx_timestamp_timeout 50
+# --uds_address: one control socket per instance. Several ptp4l instances on one machine used to
+# share /var/run/ptp4l, where the last one started wins and phc2sys -w may gate on the wrong
+# instance - the visss_sync_* units point phc2sys -z at this same per-instance socket.
+ExecStart=/usr/sbin/ptp4l -i $%i -m --tx_timestamp_timeout 50 --uds_address /var/run/ptp4l_%i
 Restart=always
 RestartSec=5
 
