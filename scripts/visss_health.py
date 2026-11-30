@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VISSS health check: DHCP server, camera-NIC link speed, PTP.
+"""VISSS health check: camera visible, DHCP server, camera-NIC link speed, PTP.
 
 Runs as a root systemd oneshot (visss_health.timer fires it every 60 s) and writes the result to
 /run/visss/health.json - the only interface to the GUI (which colours three status fields with
@@ -16,6 +16,7 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
       "timestamp": 1764500000.0,
       "hostname": "visss3-leader",
       "checks": {
+        "camera":    {"state": "ok",   "message": "leader (enp4s0): Teledyne DALSA M2050 S1234567, IP 192.168.100.10"},
         "dhcp":      {"state": "ok",   "message": "isc-dhcp-server: active, listening on UDP 67"},
         "nic_speed": {"state": "fail", "message": "visss3_leader (enp4s0): 1000 Mb/s, expected 5000"},
         "ptp":       {"state": "na",   "message": "no visss_ptp_*/visss_sync_* units enabled"}
@@ -29,11 +30,18 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
 Several details are combined into one check: any fail -> fail (the check's message lists all
 failing items, "; "-separated), else any ok -> ok, else na.
 
+The camera check sends a GigE Vision discovery broadcast (GVCP, UDP port 3956) out of each
+camera NIC - the same request lsgev and the vendor SDKs use, but without depending on either SDK,
+so it works for Teledyne and Emergent alike. Cameras answer discovery at any time, also while
+another application is streaming from them. It also catches a camera that fell back to a
+link-local address because DHCP failed: it still answers, but its IP is outside the NIC's subnet.
+
 Configuration sources - each value is set in exactly one place:
 - NIC names: only in the env file (VISSS_INTERFACES.env); the PTP systemd units need them there,
   and resolve_interface() maps a camera's "interface" value (a variable name from that file -
   preferred - or a plain NIC name, which is used unchanged) to the actual NIC.
-- Expected NIC speed (per camera "nicSpeed") and the PTP offset limit (top-level
+- Which cameras to look for (per camera "interface" and optional "serialnumber") and the
+  expected NIC speed (per camera "nicSpeed") and the PTP offset limit (top-level
   "ptpMaxOffsetNs", default 10000): only in the deployment YAML - the file "configFile" in the
   settings file (--settings) points to, i.e. the same YAML the GUI has loaded (re-read on every
   run, so the checks follow whichever YAML the GUI currently has). The PTP checks themselves
@@ -46,10 +54,13 @@ Usage:
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
+import select
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -70,6 +81,20 @@ COMMAND_TIMEOUT = 10
 OFFSET_MAX_AGE = 30.0
 DEFAULT_PTP_MAX_OFFSET_NS = 10000
 DHCP_UNITS = ("isc-dhcp-server", "dnsmasq", "kea-dhcp4-server")
+# All checks, in the order the GUI shows them (left to right).
+CHECK_NAMES = ("camera", "dhcp", "nic_speed", "ptp")
+# GigE Vision Control Protocol (GVCP) discovery, GigE Vision spec section "DISCOVERY":
+# request = 8-byte header (key 0x42, flags, command 0x0002, length 0, request id); flags 0x11 =
+# acknowledge required (0x01) + allow broadcast acknowledge (0x10), so a camera with an IP outside
+# the NIC's subnet (e.g. link-local after a DHCP failure) still gets its answer through.
+# ack = 8-byte header (status, answer 0x0003, length, ack id) + 248-byte payload laid out like
+# the device's bootstrap registers 0x0000-0x00F7.
+GVCP_PORT = 3956
+GVCP_DISCOVERY_CMD = 0x0002
+GVCP_DISCOVERY_ACK = 0x0003
+GVCP_DISCOVERY_FLAGS = 0x11
+GVCP_DISCOVERY_PAYLOAD = 0xF8
+DISCOVERY_TIMEOUT = 1.0
 # Matches the port state changes ptp4l logs in its -m output, e.g. (real line from visss01,
 # journald -o short-unix; every message is logged twice, with and without ptp4l's own prefix):
 #   1795756827.911055 visss01 ptp4l[1367]: ptp4l[4290073.935]: port 1: LISTENING to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES
@@ -166,6 +191,61 @@ def load_yaml_file(path: str) -> Tuple[Optional[object], Optional[str]]:
         return None, str(exception)
 
 
+def load_deployment_yaml(
+    settings_path: str,
+) -> Tuple[dict, str, Optional[Tuple[str, str]]]:
+    """Load the settings file and the deployment YAML its configFile points to.
+
+    Returns (deployment, config_path, problem); problem is None on success, otherwise a
+    (state, message) tuple: ("na", ...) when there is no configuration to follow (settings file
+    missing/unreadable/invalid, no configFile key in it) and ("fail", <the error>) when the
+    configured deployment YAML cannot be read or is not a mapping.
+    """
+    settings, error = load_yaml_file(settings_path)
+    if error is not None or not isinstance(settings, dict):
+        return (
+            {},
+            "",
+            (
+                "na",
+                "settings file %s missing, unreadable or invalid%s"
+                % (settings_path, ": %s" % error if error else ""),
+            ),
+        )
+    config_path = settings.get("configFile")
+    if not config_path:
+        return {}, "", ("na", "no configFile in %s" % settings_path)
+    deployment, error = load_yaml_file(config_path)
+    if error is not None:
+        return {}, config_path, ("fail", "%s: %s" % (config_path, error))
+    if not isinstance(deployment, dict):
+        return {}, config_path, ("fail", "%s: not a YAML mapping" % config_path)
+    return deployment, config_path, None
+
+
+def load_camera_entries(
+    settings_path: str,
+) -> Tuple[List[dict], Optional[Tuple[str, str]]]:
+    """Return (cameras, problem) for the camera check: every camera entry of the deployment
+    YAML that has an `interface` key (nicSpeed is not needed here). problem is None, or a
+    (state, message) tuple like load_deployment_yaml()'s, with ("na", ...) also when no camera
+    has an interface key."""
+    deployment, config_path, problem = load_deployment_yaml(settings_path)
+    if problem is not None:
+        return [], problem
+    raw_cameras = deployment.get("camera")
+    cameras = []
+    if isinstance(raw_cameras, list):
+        cameras = [
+            camera
+            for camera in raw_cameras
+            if isinstance(camera, dict) and camera.get("interface") is not None
+        ]
+    if not cameras:
+        return [], ("na", "no camera in %s has an interface key" % config_path)
+    return cameras, None
+
+
 def load_deployment(
     settings_path: str,
 ) -> Tuple[List[dict], int, Optional[Tuple[str, str]]]:
@@ -183,25 +263,9 @@ def load_deployment(
     """
     cameras: List[dict] = []
     max_offset_ns = DEFAULT_PTP_MAX_OFFSET_NS
-    settings, error = load_yaml_file(settings_path)
-    if error is not None or not isinstance(settings, dict):
-        return (
-            cameras,
-            max_offset_ns,
-            (
-                "na",
-                "settings file %s missing, unreadable or invalid%s"
-                % (settings_path, ": %s" % error if error else ""),
-            ),
-        )
-    config_path = settings.get("configFile")
-    if not config_path:
-        return cameras, max_offset_ns, ("na", "no configFile in %s" % settings_path)
-    deployment, error = load_yaml_file(config_path)
-    if error is not None:
-        return cameras, max_offset_ns, ("fail", "%s: %s" % (config_path, error))
-    if not isinstance(deployment, dict):
-        return cameras, max_offset_ns, ("fail", "%s: not a YAML mapping" % config_path)
+    deployment, config_path, problem = load_deployment_yaml(settings_path)
+    if problem is not None:
+        return cameras, max_offset_ns, problem
     try:
         max_offset_ns = int(deployment["ptpMaxOffsetNs"])
     except (KeyError, TypeError, ValueError):
@@ -426,6 +490,196 @@ def check_nic_speed(
     return details
 
 
+def build_discovery_packet(request_id: int) -> bytes:
+    """Return a GVCP DISCOVERY_CMD packet (see the GVCP_* constants)."""
+    return struct.pack(
+        ">BBHHH", 0x42, GVCP_DISCOVERY_FLAGS, GVCP_DISCOVERY_CMD, 0, request_id & 0xFFFF
+    )
+
+
+def _gvcp_string(raw: bytes) -> str:
+    """Decode a zero-padded ASCII field of a discovery ack."""
+    return raw.split(b"\x00", 1)[0].decode("ascii", "replace").strip()
+
+
+def parse_discovery_ack(data: bytes) -> Optional[Dict[str, str]]:
+    """Parse a GVCP DISCOVERY_ACK. Returns None if `data` is not a successful discovery ack,
+    else a dict with ip, mac, manufacturer, model, serial and user_name."""
+    if len(data) < 8 + GVCP_DISCOVERY_PAYLOAD:
+        return None
+    status, answer, _, _ = struct.unpack(">HHHH", data[:8])
+    if status != 0 or answer != GVCP_DISCOVERY_ACK:
+        return None
+    payload = data[8 : 8 + GVCP_DISCOVERY_PAYLOAD]
+    return {
+        "ip": socket.inet_ntoa(payload[0x24:0x28]),
+        "mac": ":".join("%02x" % byte for byte in payload[0x0A:0x10]),
+        "manufacturer": _gvcp_string(payload[0x48:0x68]),
+        "model": _gvcp_string(payload[0x68:0x88]),
+        "serial": _gvcp_string(payload[0xD8:0xE8]),
+        "user_name": _gvcp_string(payload[0xE8:0xF8]),
+    }
+
+
+def discover_cameras(
+    nic: str, timeout: float = DISCOVERY_TIMEOUT
+) -> Tuple[List[Dict[str, str]], Optional[str]]:
+    """Broadcast one GVCP discovery request out of `nic` and collect the answers for `timeout`
+    seconds. Returns (devices, error); error is None on success (devices may still be empty).
+    Needs root (SO_BINDTODEVICE)."""
+    devices: List[Dict[str, str]] = []
+    request_id = int(time.time()) & 0xFFFF or 1
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, nic.encode())
+            sock.bind(("", 0))
+            sock.sendto(
+                build_discovery_packet(request_id), ("255.255.255.255", GVCP_PORT)
+            )
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                readable, _, _ = select.select([sock], [], [], remaining)
+                if not readable:
+                    break
+                data, _ = sock.recvfrom(2048)
+                device = parse_discovery_ack(data)
+                if device is not None and device not in devices:
+                    devices.append(device)
+    except OSError as exception:
+        return devices, "discovery on %s failed: %s" % (nic, exception)
+    return devices, None
+
+
+def parse_ip_addr(text: str) -> List[ipaddress.IPv4Interface]:
+    """Parse `ip -4 -o addr show dev NIC` output into the NIC's IPv4 interfaces."""
+    interfaces = []
+    for match in re.finditer(r"\binet (\d+\.\d+\.\d+\.\d+/\d+)", text):
+        interfaces.append(ipaddress.IPv4Interface(match.group(1)))
+    return interfaces
+
+
+def _same_serial(expected: object, seen: str) -> bool:
+    """Compare serial numbers case-insensitively and ignoring leading zeros."""
+    a = str(expected).strip().lower().lstrip("0")
+    b = seen.strip().lower().lstrip("0")
+    return a != "" and a == b
+
+
+def _describe(device: Dict[str, str]) -> str:
+    return " ".join(
+        part
+        for part in (device["manufacturer"], device["model"], device["serial"])
+        if part
+    )
+
+
+def evaluate_cameras(
+    cameras: List[dict],
+    nic: str,
+    name_suffix: str,
+    devices: List[Dict[str, str]],
+    networks: List[ipaddress.IPv4Interface],
+) -> List[Dict[str, str]]:
+    """One camera detail per camera entry on `nic`, given the discovery answers on that NIC and
+    the NIC's IPv4 addresses. A camera with a serialnumber must be among the answers; one
+    without needs at least one answer. Its IP must be inside one of the NIC's subnets.
+    """
+    details = []
+    seen = ", ".join(
+        "%s (%s)" % (device["serial"] or "?", device["ip"]) for device in devices
+    )
+    for camera in cameras:
+        label = str(camera.get("name") or camera.get("interface"))
+        name = "%s%s" % (label, name_suffix)
+        expected = camera.get("serialnumber")
+        if expected is not None and str(expected).strip():
+            matches = [d for d in devices if _same_serial(expected, d["serial"])]
+        else:
+            matches = devices[:1]
+        if not matches:
+            if not devices:
+                message = "no camera answered GigE Vision discovery on %s" % nic
+            else:
+                message = "serial %s not found on %s (seen: %s)" % (expected, nic, seen)
+            details.append(make_detail("camera", name, "fail", message))
+            continue
+        device = matches[0]
+        address = ipaddress.IPv4Address(device["ip"])
+        if not any(address in network.network for network in networks):
+            subnets = ", ".join(str(network.network) for network in networks) or "none"
+            details.append(
+                make_detail(
+                    "camera",
+                    name,
+                    "fail",
+                    "%s visible but its IP %s is outside %s's subnet (%s), DHCP problem?"
+                    % (_describe(device), device["ip"], nic, subnets),
+                )
+            )
+            continue
+        details.append(
+            make_detail(
+                "camera",
+                name,
+                "ok",
+                "%s, IP %s" % (_describe(device), device["ip"]),
+            )
+        )
+    return details
+
+
+def check_camera(
+    cameras: List[dict], env_path: str = DEFAULT_ENV_FILE
+) -> List[Dict[str, str]]:
+    """Camera details for every camera entry with an `interface` key: one discovery per NIC,
+    then evaluate_cameras() per NIC."""
+    env, _ = _load_env(env_path)
+    by_nic: Dict[str, List[dict]] = {}
+    labels: Dict[str, str] = {}
+    for camera in cameras:
+        value = str(camera.get("interface"))
+        nic = resolve_interface(value, env_path)
+        by_nic.setdefault(nic, []).append(camera)
+        labels[nic] = value if value in env else ""
+    details = []
+    for nic, nic_cameras in by_nic.items():
+        suffix = " (%s)" % nic
+        if read_sysfs("/sys/class/net/%s/operstate" % nic) is None:
+            source = " (from %s)" % labels[nic] if labels[nic] else ""
+            for camera in nic_cameras:
+                details.append(
+                    make_detail(
+                        "camera",
+                        "%s%s" % (camera.get("name") or nic, suffix),
+                        "fail",
+                        "interface %s%s not found" % (nic, source),
+                    )
+                )
+            continue
+        returncode, stdout, error = run_cmd(
+            ["ip", "-4", "-o", "addr", "show", "dev", nic]
+        )
+        networks = parse_ip_addr(stdout) if returncode == 0 else []
+        devices, error = discover_cameras(nic)
+        if error is not None and not devices:
+            for camera in nic_cameras:
+                details.append(
+                    make_detail(
+                        "camera",
+                        "%s%s" % (camera.get("name") or nic, suffix),
+                        "fail",
+                        error,
+                    )
+                )
+            continue
+        details.extend(evaluate_cameras(nic_cameras, nic, suffix, devices, networks))
+    return details
+
+
 def enabled_ptp_units() -> List[str]:
     """Return the enabled visss_ptp_*/visss_sync_* service units."""
     returncode, stdout, _ = run_cmd(
@@ -616,12 +870,22 @@ def collect(
     nic_problem: Optional[Tuple[str, str]],
     max_offset_ns: int,
     env_path: str,
+    discovery_cameras: Optional[List[dict]] = None,
+    camera_problem: Optional[Tuple[str, str]] = ("na", "not configured"),
 ) -> Tuple[float, List[Dict[str, str]]]:
     """Run all checks, returning (timestamp, details). An exception in a check becomes a fail
     detail instead of a crash. nic_problem is load_deployment()'s (state, message) for the
-    nic_speed check when the configuration itself is the problem (na/fail), else None.
+    nic_speed check when the configuration itself is the problem (na/fail), else None;
+    discovery_cameras/camera_problem are the same from load_camera_entries() for the camera
+    check.
     """
     now = time.time()
+
+    def _camera():
+        if camera_problem is not None:
+            state, message = camera_problem
+            return [make_detail("camera", "camera", state, message)]
+        return check_camera(discovery_cameras or [], env_path)
 
     def _nic():
         if nic_problem is not None:
@@ -630,6 +894,7 @@ def collect(
         return check_nic_speed(cameras, env_path)
 
     checks = (
+        ("camera", _camera),
         ("dhcp", check_dhcp),
         ("nic_speed", _nic),
         ("ptp", lambda: check_ptp(max_offset_ns)),
@@ -648,7 +913,7 @@ def collect(
 def build_result(now: float, details: List[Dict[str, str]]) -> Dict[str, object]:
     """Group the details into the final document (see the module docstring)."""
     checks = {}
-    for check in ("dhcp", "nic_speed", "ptp"):
+    for check in CHECK_NAMES:
         check_details = [detail for detail in details if detail["check"] == check]
         if check_details:
             checks[check] = combine_check(check_details)
@@ -695,10 +960,10 @@ def print_state_changes(
     previous_checks = previous.get("checks")
     if not isinstance(previous_checks, dict):
         return
-    for check in ("dhcp", "nic_speed", "ptp"):
+    for check in CHECK_NAMES:
         old = previous_checks.get(check)
-        new = result["checks"][check]
-        if not isinstance(old, dict):
+        new = result["checks"].get(check)
+        if not isinstance(old, dict) or not isinstance(new, dict):
             continue
         if old.get("state") != new["state"]:
             print(
@@ -709,7 +974,7 @@ def print_state_changes(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="VISSS health check: DHCP server, NIC link speed, PTP."
+        description="VISSS health check: camera visible, DHCP server, NIC link speed, PTP."
     )
     parser.add_argument(
         "--settings",
@@ -738,7 +1003,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     cameras, max_offset_ns, nic_problem = load_deployment(args.settings)
-    now, details = collect(cameras, nic_problem, max_offset_ns, args.env)
+    discovery_cameras, camera_problem = load_camera_entries(args.settings)
+    now, details = collect(
+        cameras,
+        nic_problem,
+        max_offset_ns,
+        args.env,
+        discovery_cameras,
+        camera_problem,
+    )
     result = build_result(now, details)
 
     if args.print_json:

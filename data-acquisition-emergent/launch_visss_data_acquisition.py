@@ -88,7 +88,7 @@ REQUIREDCONFIG = {
 
 LOGFORMAT = "%(asctime)s: %(levelname)s: %(name)s:%(message)s"
 
-# System health (DHCP server, camera-NIC link speed, PTP): /run/visss/health.json is written
+# System health (camera visible, DHCP server, camera-NIC link speed, PTP): /run/visss/health.json is written
 # every 60 s by scripts/visss_health.py, run by systemd's visss_health.timer - see that script
 # for the exact contract. The GUI only reads it (must keep working when it is missing, i.e. when
 # the health timer is not installed on this machine). A file older than HEALTHMAXAGE seconds
@@ -96,8 +96,13 @@ LOGFORMAT = "%(asctime)s: %(levelname)s: %(name)s:%(message)s"
 HEALTHFILE = "/run/visss/health.json"
 HEALTHMAXAGE = 180
 # check key in health.json -> short label shown in the config frame; packed side=tk.RIGHT in
-# reversed order so they read "DHCP NIC SPEED PTP" left to right.
-HEALTHLABELS = (("dhcp", "DHCP"), ("nic_speed", "NIC SPEED"), ("ptp", "PTP"))
+# reversed order so they read "CAMERA DHCP NIC SPEED PTP" left to right.
+HEALTHLABELS = (
+    ("camera", "CAMERA"),
+    ("dhcp", "DHCP"),
+    ("nic_speed", "NIC SPEED"),
+    ("ptp", "PTP"),
+)
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
 
 # The per-camera "interface" key in the deployment YAML may be a variable name from
@@ -2126,9 +2131,10 @@ class GUI(object):
 
         self.appsConfigFrame = config
 
-        # System health fields (DHCP / NIC / PTP), see _pollHealth(). Created here and NOT in
+        # System health fields (CAMERA / DHCP / NIC / PTP), see _pollHealth(). Created here and NOT in
         # buildApps(): they do not depend on the deployment YAML, so destroyApps() must not
-        # touch them. Packed in reversed order so the strip reads "DHCP NIC PTP" left to right.
+        # touch them. Packed in reversed order so the strip reads "CAMERA DHCP NIC PTP" left to
+        # right.
         self.healthWidgets = {}
         self.healthTooltips = {}
         self.healthStates = (
@@ -2725,7 +2731,7 @@ class GUI(object):
 
     def _pollHealth(self):
         """
-        Update the DHCP/NIC/PTP health fields from /run/visss/health.json (written every 60 s by
+        Update the CAMERA/DHCP/NIC/PTP health fields from /run/visss/health.json (written every 60 s by
         scripts/visss_health.py, run by systemd's visss_health.timer - see that script for the
         exact contract). The file is tiny tmpfs JSON, so reading it on the Tk main thread every
         10 s is fine. Colour code: green = ok, red = failed, gray = not configured on this

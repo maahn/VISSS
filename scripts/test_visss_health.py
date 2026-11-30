@@ -15,7 +15,6 @@ from unittest import mock
 
 import visss_health
 
-
 # Real lines from visss01 (journalctl -u 'visss_ptp_*' -o short-unix; every ptp4l message is
 # logged twice, with and without ptp4l's own "ptp4l[...]: " prefix - the parser has to cope with
 # both):
@@ -466,6 +465,208 @@ class PrintStateChangesTest(unittest.TestCase):
             visss_health.print_state_changes(self.result(), self.result(nic="fail"))
         (line,), _ = fake_print.call_args
         self.assertEqual(line, "visss_health: nic_speed ok -> fail: nic message")
+
+
+def make_discovery_ack(
+    ip="192.168.100.10",
+    serial="S1234567",
+    model="M2050",
+    manufacturer="Teledyne DALSA",
+    status=0,
+    answer=0x0003,
+):
+    """Build a GVCP DISCOVERY_ACK the way a camera sends it (header + 248-byte payload)."""
+    import socket
+    import struct
+
+    payload = bytearray(0xF8)
+    payload[0x0A:0x10] = bytes([0x00, 0x01, 0xEC, 0x12, 0x34, 0x56])
+    payload[0x24:0x28] = socket.inet_aton(ip)
+    payload[0x48 : 0x48 + len(manufacturer)] = manufacturer.encode()
+    payload[0x68 : 0x68 + len(model)] = model.encode()
+    payload[0xD8 : 0xD8 + len(serial)] = serial.encode()
+    return struct.pack(">HHHH", status, answer, 0xF8, 1) + bytes(payload)
+
+
+class DiscoveryPacketTest(unittest.TestCase):
+    def test_request_layout(self):
+        packet = visss_health.build_discovery_packet(0x1234)
+        self.assertEqual(
+            packet, bytes([0x42, 0x11, 0x00, 0x02, 0x00, 0x00, 0x12, 0x34])
+        )
+
+    def test_ack_is_parsed(self):
+        device = visss_health.parse_discovery_ack(make_discovery_ack())
+        self.assertEqual(device["ip"], "192.168.100.10")
+        self.assertEqual(device["serial"], "S1234567")
+        self.assertEqual(device["model"], "M2050")
+        self.assertEqual(device["manufacturer"], "Teledyne DALSA")
+        self.assertEqual(device["mac"], "00:01:ec:12:34:56")
+
+    def test_short_packet_is_ignored(self):
+        self.assertIsNone(visss_health.parse_discovery_ack(make_discovery_ack()[:100]))
+
+    def test_error_status_is_ignored(self):
+        self.assertIsNone(
+            visss_health.parse_discovery_ack(make_discovery_ack(status=0x8001))
+        )
+
+    def test_other_answer_is_ignored(self):
+        self.assertIsNone(
+            visss_health.parse_discovery_ack(make_discovery_ack(answer=0x0081))
+        )
+
+
+class ParseIpAddrTest(unittest.TestCase):
+    def test_parses_ipv4_addresses(self):
+        text = (
+            "3: enp4s0    inet 192.168.100.1/24 brd 192.168.100.255 scope global enp4s0\\"
+            "       valid_lft forever preferred_lft forever\n"
+        )
+        networks = visss_health.parse_ip_addr(text)
+        self.assertEqual([str(n) for n in networks], ["192.168.100.1/24"])
+
+    def test_no_address(self):
+        self.assertEqual(visss_health.parse_ip_addr(""), [])
+
+
+class EvaluateCamerasTest(unittest.TestCase):
+    def setUp(self):
+        import ipaddress
+
+        self.networks = [ipaddress.IPv4Interface("192.168.100.1/24")]
+        self.device = visss_health.parse_discovery_ack(make_discovery_ack())
+
+    def evaluate(self, cameras, devices):
+        return visss_health.evaluate_cameras(
+            cameras, "enp4s0", " (enp4s0)", devices, self.networks
+        )
+
+    def test_expected_serial_found_in_subnet_is_ok(self):
+        details = self.evaluate(
+            [{"name": "leader", "interface": "X", "serialnumber": "S1234567"}],
+            [self.device],
+        )
+        self.assertEqual(details[0]["state"], "ok")
+        self.assertEqual(details[0]["name"], "leader (enp4s0)")
+        self.assertIn("192.168.100.10", details[0]["message"])
+
+    def test_serial_match_ignores_case_and_leading_zeros(self):
+        device = visss_health.parse_discovery_ack(make_discovery_ack(serial="0042"))
+        details = self.evaluate(
+            [{"name": "a", "interface": "X", "serialnumber": 42}], [device]
+        )
+        self.assertEqual(details[0]["state"], "ok")
+
+    def test_wrong_serial_fails_and_lists_what_was_seen(self):
+        details = self.evaluate(
+            [{"name": "a", "interface": "X", "serialnumber": "S7654321"}],
+            [self.device],
+        )
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("S7654321 not found", details[0]["message"])
+        self.assertIn("S1234567 (192.168.100.10)", details[0]["message"])
+
+    def test_no_answer_fails(self):
+        details = self.evaluate([{"name": "a", "interface": "X"}], [])
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("no camera answered", details[0]["message"])
+
+    def test_without_serial_any_answer_is_ok(self):
+        details = self.evaluate([{"name": "a", "interface": "X"}], [self.device])
+        self.assertEqual(details[0]["state"], "ok")
+
+    def test_link_local_ip_fails_with_dhcp_hint(self):
+        device = visss_health.parse_discovery_ack(
+            make_discovery_ack(ip="169.254.10.20")
+        )
+        details = self.evaluate(
+            [{"name": "a", "interface": "X", "serialnumber": "S1234567"}], [device]
+        )
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("169.254.10.20", details[0]["message"])
+        self.assertIn("DHCP", details[0]["message"])
+
+
+class CheckCameraTest(unittest.TestCase):
+    def test_missing_nic_fails_without_discovery(self):
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value=None
+        ), mock.patch.object(
+            visss_health, "resolve_interface", return_value="enpX"
+        ), mock.patch.object(
+            visss_health, "discover_cameras"
+        ) as fake_discover:
+            details = visss_health.check_camera(
+                [{"name": "a", "interface": "enpX"}], "/nonexistent.env"
+            )
+        fake_discover.assert_not_called()
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("interface enpX not found", details[0]["message"])
+
+    def test_one_discovery_per_nic(self):
+        device = visss_health.parse_discovery_ack(make_discovery_ack())
+        cameras = [
+            {"name": "a", "interface": "enp4s0", "serialnumber": "S1234567"},
+            {"name": "b", "interface": "enp4s0", "serialnumber": "S9999999"},
+        ]
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value="up"
+        ), mock.patch.object(
+            visss_health, "resolve_interface", side_effect=lambda v, e: v
+        ), mock.patch.object(
+            visss_health,
+            "run_cmd",
+            return_value=(0, "inet 192.168.100.1/24 brd x", ""),
+        ), mock.patch.object(
+            visss_health, "discover_cameras", return_value=([device], None)
+        ) as fake_discover:
+            details = visss_health.check_camera(cameras, "/nonexistent.env")
+        fake_discover.assert_called_once_with("enp4s0")
+        self.assertEqual([d["state"] for d in details], ["ok", "fail"])
+
+
+class LoadCameraEntriesTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.settings_path = os.path.join(self._tmp.name, ".visss.yaml")
+
+    def _write(self, name, text):
+        path = os.path.join(self._tmp.name, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def test_missing_settings_gives_na(self):
+        cameras, problem = visss_health.load_camera_entries(self.settings_path)
+        self.assertEqual(cameras, [])
+        self.assertEqual(problem[0], "na")
+
+    def test_cameras_with_interface_are_returned_without_nicspeed(self):
+        deployment = self._write(
+            "deploy.yaml",
+            "camera:\n"
+            "  - {name: a, interface: LEADER_NIC_VISSS}\n"
+            "  - {name: b}\n",
+        )
+        self._write(".visss.yaml", "configFile: %s\n" % deployment)
+        cameras, problem = visss_health.load_camera_entries(self.settings_path)
+        self.assertIsNone(problem)
+        self.assertEqual([c["name"] for c in cameras], ["a"])
+
+    def test_no_interface_gives_na(self):
+        deployment = self._write("deploy.yaml", "camera:\n  - {name: a}\n")
+        self._write(".visss.yaml", "configFile: %s\n" % deployment)
+        cameras, problem = visss_health.load_camera_entries(self.settings_path)
+        self.assertEqual(problem[0], "na")
+
+
+class CameraCheckInResultTest(unittest.TestCase):
+    def test_camera_is_a_check_and_na_by_default(self):
+        result = visss_health.build_result(1.0, [])
+        self.assertEqual(list(result["checks"]), ["camera", "dhcp", "nic_speed", "ptp"])
+        self.assertEqual(result["checks"]["camera"]["state"], "na")
 
 
 if __name__ == "__main__":

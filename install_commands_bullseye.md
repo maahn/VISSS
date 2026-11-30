@@ -359,9 +359,16 @@ optional health-check keys:
 ptpMaxOffsetNs: 10000
 camera:
   - name: leader
+    serialnumber: S1234567      # already there; the camera check looks for this serial
     interface: LEADER_NIC_VISSS # variable name from VISSS_INTERFACES.env (preferred) or plain NIC name
     nicSpeed: 5000              # Mb/s, optional; e.g. 1000 on visss1 (1G interface)
 ```
+Camera check: for every camera entry with `interface`, the health check sends a GigE Vision
+discovery broadcast (the same request `lsgev` uses, but without needing a vendor SDK) out of that
+NIC. Red if no camera answers, if the camera's `serialnumber` is not among the answers (the
+message lists the serials it saw), or if the camera answers with an IP outside the NIC's subnet
+(typically a link-local 169.254.x.x address after a DHCP failure). Gray if no camera has
+`interface`.
 Write the env **variable name** in `interface`, so NIC names are defined only in
 `VISSS_INTERFACES.env` (a plain NIC name like `enp4s0` also works — the health check and the
 launcher resolve it through `resolve_interface()`, and a name that is not a variable in the env
@@ -431,7 +438,7 @@ make sure chrony and ntp are not running
 ps -ef | grep -E 'chronyd|ntpd|timesyncd'
 ```
 
-4. Enable the health monitor (DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the DHCP/NIC/PTP status fields:
+4. Enable the health monitor (camera visible, DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the CAMERA/DHCP/NIC/PTP status fields:
 ```bash
 sudo cp -v ~/VISSS/scripts/services/visss_health.service ~/VISSS/scripts/services/visss_health.timer /etc/systemd/system/
 sudo systemctl daemon-reload
