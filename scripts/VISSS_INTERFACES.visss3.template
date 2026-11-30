@@ -2,3 +2,8 @@ LEADER_NIC_INTERNET=enp7s0
 LEADER_NIC_VISSS=enp4s0
 FOLLOWER_NIC_INTERNET=enp6s0
 FOLLOWER_NIC_VISSS=enp8s0
+# expected link speed in Mb/s; NICs without this key are not checked
+LEADER_NIC_VISSS_SPEED=5000
+FOLLOWER_NIC_VISSS_SPEED=5000
+# PTP offset limit in ns (default 10000)
+VISSS_PTP_MAX_OFFSET_NS=10000
