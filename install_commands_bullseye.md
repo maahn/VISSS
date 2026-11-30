@@ -175,6 +175,28 @@ or
 lsgev
 ```
 
+Then make the DHCP server survive a crash and the known boot race (it used to start before the camera NIC had its IP address and die with "Not configured to listen on any interfaces"):
+```bash
+sudo mkdir -p /etc/systemd/system/isc-dhcp-server.service.d
+sudo cp ~/VISSS/scripts/services/isc-dhcp-server.service.d/visss.conf /etc/systemd/system/isc-dhcp-server.service.d/
+sudo systemctl daemon-reload
+```
+Note: step 2 of "VISSS Software Setup" / "System Services" copies `scripts/services/*` with `cp`, which does **not** copy the `isc-dhcp-server.service.d` directory - that is why the drop-in is installed separately here.
+
+Also recommend long leases in `/etc/dhcp/dhcpd.conf`, so a short DHCP outage does no harm (a camera that fails to renew keeps using its address for the lease duration):
+```
+default-lease-time 604800;   # 7 days
+max-lease-time 2592000;      # 30 days
+```
+and optionally give the cameras fixed addresses (per camera MAC, outside the `range` above):
+```
+host camera1 {
+  hardware ethernet 00:01:0d:c5:59:c6;
+  fixed-address 192.168.100.10;
+}
+```
+Restart the service after touching the config (see above). `dnsmasq` is a lighter possible future replacement for `isc-dhcp-server` (single package, config in one file, also serves DNS); not used for now - the health check treats all three of `isc-dhcp-server`, `dnsmasq` and `kea-dhcp4-server` as candidates.
+
 ## VISSS Software Setup
 
 1. Clone repositories:
@@ -299,6 +321,16 @@ Open browser at http://localhost:8384/.
 ```bash
 ln -s /home/visss/visss_config/visss2/VISSS_INTERFACES.env VISSS_INTERFACES.env
 ```
+Optionally add the health-check keys to the env file (NICs without a `*_SPEED` key are not
+speed-checked; the offset limit defaults to 10000 ns):
+```
+# expected link speed in Mb/s; NICs without this key are not checked
+LEADER_NIC_VISSS_SPEED=5000
+FOLLOWER_NIC_VISSS_SPEED=5000
+# PTP offset limit in ns (default 10000)
+VISSS_PTP_MAX_OFFSET_NS=10000
+```
+(See `scripts/VISSS_INTERFACES.visss3.template`.)
 
 2. Install services:
 ```bash
@@ -343,15 +375,25 @@ sudo systemctl status visss_sync_nic_clock_to@FOLLOWER_NIC_VISSS
 sudo systemctl status visss_sync_nic_clock_to_systemclock
 ```
 
-make sure chrony and ntp are not running
-```bash
-ps -ef | grep -E 'chronyd|ntpd|timesyncd'
-```
 for 5G cameras runs every minute
 ```bash
 sudo systemctl enable --now visss_check-5gbit@FOLLOWER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@FOLLOWER_NIC_VISSS.service
 ```
+
+make sure chrony and ntp are not running
+```bash
+ps -ef | grep -E 'chronyd|ntpd|timesyncd'
+```
+
+4. Enable the health monitor (DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the DHCP/NIC/PTP status fields:
+```bash
+sudo cp -v ~/VISSS/scripts/services/visss_health.service ~/VISSS/scripts/services/visss_health.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now visss_health.timer
+cat /run/visss/health.json
+```
+Note: the `cp` in step 2 does not copy the `isc-dhcp-server.service.d` drop-in directory - install it as described in the "DHCP Server" section above.
 
 You get better logs without beeing sudo with
 ```bash

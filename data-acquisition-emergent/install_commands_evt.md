@@ -188,6 +188,25 @@ dev box's topology; a real two-PC deployment would use §3b/§3c instead). The s
 `scripts/services/*` systemd units apply regardless of which camera SDK is in use - PTP setup is
 fully independent of the Teledyne/Emergent choice.
 
+## Health monitoring (DHCP / NIC link speed / PTP)
+
+Enable `visss_health.timer` exactly as described in `install_commands_bullseye.md` ("System
+Services → PTP Clock and NIC Configuration", step 4): it runs `scripts/visss_health.py` every
+minute as root and writes `/run/visss/health.json`, which the Python launcher shows as the three
+DHCP/NIC/PTP status fields (green = ok, red = failed, gray = not configured). The Emergent box's
+camera NICs (e.g. microVISSS's `enp129s0f0np0`, Mellanox-style naming) are a different chipset
+from the Teledyne machines' Intel ixgbe 5G setup - their supported link speeds were not verifiable
+from this session's machine, so do **not** blindly enable the 5G check (`visss_check-5gbit@*.timer`)
+on them; if you want their speed checked, set the expected speed with a `<ROLE>_NIC_*_SPEED` key
+in `VISSS_INTERFACES.env` (see the bullseye doc) instead.
+
+DHCP on the Teledyne machines: `isc-dhcp-server` (the visss01/visss2 leader box serves the
+camera at 192.168.100.10 on its VISSS NIC). The EVT box's DHCP setup could not be inspected from
+this session (which ran on visss01) - check `systemctl list-unit-files 'isc-dhcp-server*'
+'dnsmasq*' 'kea*'` on the EVT box; the health check reports "na" when none of them is enabled.
+If you add a DHCP server, use the bullseye doc's "DHCP Server" section (including the
+`isc-dhcp-server.service.d` drop-in).
+
 ## Building and running the VISSS EVT client
 
 See `data-acquisition-emergent/README.md` and the root `AI.md` for the authoritative
