@@ -1,6 +1,9 @@
 # Prerequisites
 *.d
 
+# ...but not systemd drop-in directories, which conventionally end in .d
+!scripts/services/*.d/
+
 # Compiled Object files
 *.slo
 *.lo
