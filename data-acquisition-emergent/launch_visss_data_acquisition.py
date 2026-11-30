@@ -87,6 +87,17 @@ REQUIREDCONFIG = {
 
 
 LOGFORMAT = "%(asctime)s: %(levelname)s: %(name)s:%(message)s"
+
+# System health (DHCP server, camera-NIC link speed, PTP): /run/visss/health.json is written
+# every 60 s by scripts/visss_health.py, run by systemd's visss_health.timer - see that script
+# for the exact contract. The GUI only reads it (must keep working when it is missing, i.e. when
+# the health timer is not installed on this machine). A file older than HEALTHMAXAGE seconds
+# means the checker itself stopped running.
+HEALTHFILE = "/run/visss/health.json"
+HEALTHMAXAGE = 180
+# check key in health.json -> short label shown in the config frame; packed side=tk.RIGHT in
+# reversed order so they read "DHCP NIC PTP" left to right.
+HEALTHLABELS = (("dhcp", "DHCP"), ("nic_speed", "NIC"), ("ptp", "PTP"))
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
 
 
@@ -161,6 +172,50 @@ def writeHTML(file, status, color):
     """
     with open(file, "w") as f:
         f.write(html)
+
+
+class ToolTip:
+    """
+    Minimal hover tooltip: shows `text` (set via settext()) in a small borderless window below
+    the widget while the pointer is over it. Used for the health status fields, where the label
+    must stay short ("DHCP") but the operator needs the reason ("nic_speed: enp4s0: 1000 Mb/s,
+    expected 5000") on hover.
+    """
+
+    def __init__(self, widget):
+        self.widget = widget
+        self.text = ""
+        self.tipwindow = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def settext(self, text):
+        self.text = text
+
+    def _show(self, event=None):
+        if not self.text or self.tipwindow is not None:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tipwindow = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry("+%d+%d" % (x, y))
+        tk.Label(
+            tw,
+            text=self.text,
+            justify=tk.LEFT,
+            background="#ffffe0",
+            relief=tk.SOLID,
+            borderwidth=1,
+            font=("tahoma", 8, "normal"),
+        ).pack(ipadx=4, ipady=2)
+
+    def _hide(self, event=None):
+        tw = self.tipwindow
+        self.tipwindow = None
+        if tw is not None:
+            tw.destroy()
 
 
 def convert2bool(var):
@@ -463,7 +518,7 @@ class runCpp:
 
         # Add context menu for copy/paste functionality
         self.scrolled_text.bind("<Button-3>", self.show_context_menu)
-        
+
         self.scrolled_text.configure(font=("TkFixedFont", 8))
         self.scrolled_text.tag_config("INFO", foreground="black")
         self.scrolled_text.tag_config("DEBUG", foreground="gray")
@@ -523,7 +578,7 @@ class runCpp:
     def show_context_menu(self, event):
         """
         Show context menu for copy/paste functionality.
-        
+
         Parameters
         ----------
         event : tkinter.Event
@@ -533,10 +588,10 @@ class runCpp:
         context_menu = tk.Menu(self.scrolled_text, tearoff=0)
         context_menu.add_command(label="Copy", command=self.copy_text)
         context_menu.add_command(label="Select All", command=self.select_all_text)
-        
+
         # Display the context menu
         context_menu.post(event.x_root, event.y_root)
-    
+
     def copy_text(self):
         """
         Copy selected text to clipboard.
@@ -548,7 +603,7 @@ class runCpp:
         except tk.TclError:
             # No selection, do nothing
             pass
-    
+
     def select_all_text(self):
         """
         Select all text in the scrolled_text widget.
@@ -556,7 +611,7 @@ class runCpp:
         self.scrolled_text.tag_add(tk.SEL, "1.0", tk.END)
         self.scrolled_text.mark_set(tk.INSERT, "1.0")
         self.scrolled_text.see(tk.INSERT)
-        
+
     def writeToStatusFile(self, status):
         """
         Write status information to a file.
@@ -1239,7 +1294,9 @@ class EmergentInstrument:
             # "microVISSS_follower"). This is what actually reaches --name/file paths below; the
             # short cameraConfig["name"] itself is otherwise unused past this point.
             name = f"{self.name}_{cameraConfig['name']}"
-            logDir = f"{self.configuration['outdir']}/{self.hostname}_{name}_{serial}/logs"
+            logDir = (
+                f"{self.configuration['outdir']}/{self.hostname}_{name}_{serial}/logs"
+            )
             try:
                 pathlib.Path(logDir).mkdir(parents=True, exist_ok=True)
             except FileExistsError:
@@ -1283,21 +1340,30 @@ class EmergentInstrument:
                 }
             )
 
-        self.wiperCameras = [c for c in self.cameras if c["serialPortWiper"] is not None]
+        self.wiperCameras = [
+            c for c in self.cameras if c["serialPortWiper"] is not None
+        ]
 
-        binary = (
-            f"{self.rootpath}/visss-data-acquisition-EVT/build/visss-data-acquisition-EVT"
-        )
+        binary = f"{self.rootpath}/visss-data-acquisition-EVT/build/visss-data-acquisition-EVT"
         self.command = [
             binary,
-            "-s", "127.0.0.1", self.configuration["outdir"],
-            "-n", self.name,
-            "-i", str(self.configuration["newfileinterval"]),
-            "-l", str(self.configuration["liveratio"]),
-            "-m", str(self.configuration["minBrightchange"]),
-            "-b", str(self.configuration.get("bitrateKbps", 10000)),
-            "-e", str(self.configuration.get("encoding", "p1")),
-            "-q", str(self.configuration.get("queueDepth", 8)),
+            "-s",
+            "127.0.0.1",
+            self.configuration["outdir"],
+            "-n",
+            self.name,
+            "-i",
+            str(self.configuration["newfileinterval"]),
+            "-l",
+            str(self.configuration["liveratio"]),
+            "-m",
+            str(self.configuration["minBrightchange"]),
+            "-b",
+            str(self.configuration.get("bitrateKbps", 10000)),
+            "-e",
+            str(self.configuration.get("encoding", "p1")),
+            "-q",
+            str(self.configuration.get("queueDepth", 8)),
         ]
         if self.configuration.get("rotateimage"):
             self.command.append("-r")
@@ -1331,7 +1397,9 @@ class EmergentInstrument:
         previous, already-working self.configuration/self.cameras/self.command are kept as-is.
         """
         freshConfiguration = deepcopy(DEFAULTGENERAL)
-        freshConfiguration.update(self.parent.read_settings(self.parent.settings["configFile"]))
+        freshConfiguration.update(
+            self.parent.read_settings(self.parent.settings["configFile"])
+        )
 
         if freshConfiguration.get("sdk", "teledyne") != "emergent":
             self.logger.warning(
@@ -1386,7 +1454,9 @@ class EmergentInstrument:
         # a fresh self.cameras lookup by serial each iteration, see checkCleaniness) rather than
         # being restarted.
         self._ensureCleanThreads()
-        self.logger.info("reloadFromYaml: reloaded deployment YAML and reapplied configuration")
+        self.logger.info(
+            "reloadFromYaml: reloaded deployment YAML and reapplied configuration"
+        )
 
     def _ensureCleanThreads(self):
         """
@@ -1451,7 +1521,9 @@ class EmergentInstrument:
         statusLine = f"{nowD}, {int(now*1000)}, {status}\n"
 
         for cam in self.cameras:
-            statusDir = f"{cam['statusDir']}/{nowD.year}/" f"{nowD.month:02}/{nowD.day:02}/"
+            statusDir = (
+                f"{cam['statusDir']}/{nowD.year}/" f"{nowD.month:02}/{nowD.day:02}/"
+            )
             statusFile = f'{statusDir}/{self.hostname}_{cam["name"]}_'
             statusFile += f'{cam["serial"]}_{nowD.year}'
             statusFile += f"{nowD.month:02}{nowD.day:02}_status.txt"
@@ -1491,7 +1563,9 @@ class EmergentInstrument:
                     if isinstance(v, list):
                         for entry in v:
                             for k1, v1 in entry.items():
-                                self.logger.debug("witeParamFile: writing: %s %s" % (k1, v1))
+                                self.logger.debug(
+                                    "witeParamFile: writing: %s %s" % (k1, v1)
+                                )
                                 file.write("%s %s\n" % (k1, v1))
                     else:
                         self.logger.debug("witeParamFile: writing %s %s" % (k, v))
@@ -1565,7 +1639,9 @@ class EmergentInstrument:
         self.logger.info("Start camera with %s" % self.command)
 
         for cam in self.wiperCameras:
-            self.logger.info("Clean camera %s using port %s" % (cam["name"], cam["serialPortWiper"]))
+            self.logger.info(
+                "Clean camera %s using port %s" % (cam["name"], cam["serialPortWiper"])
+            )
             y = Thread(target=doClean, args=(cam["serialPortWiper"],), daemon=True)
             y.start()
 
@@ -1651,6 +1727,15 @@ class EmergentInstrument:
                 if line.startswith(b"STATUS"):
                     self.status.set(string)
                     self.statusWidget.config(background="green")
+                    # The STATUS line ends with "PTP <status>" (main.cpp's
+                    # PrintStatusHeartbeat). Anything but "Slave" means this camera is not
+                    # PTP-synced right now - show the widget red even though the pipeline is
+                    # otherwise alive.
+                    if (
+                        "| PTP " in string
+                        and string.split("| PTP ", 1)[1].strip() != "Slave"
+                    ):
+                        self.statusWidget.config(background="red")
                     for cam in camsForLine:
                         writeHTML(cam["statusHtmlFile"], string, "green")
                     if self.wiperCameras:
@@ -1794,7 +1879,9 @@ class EmergentInstrument:
 
             cam = next((c for c in self.cameras if c["serial"] == serial), None)
             if cam is None:
-                self.logger.error(f"checkCleaniness: camera {serial} no longer present, stopping")
+                self.logger.error(
+                    f"checkCleaniness: camera {serial} no longer present, stopping"
+                )
                 return
 
             lastImage = cam["lastImage"]
@@ -1831,10 +1918,14 @@ class EmergentInstrument:
                 continue
 
             if dark_ratio < (wiperThreshold / 100):
-                self.logger.info(f"Image is not blocked ({cam['name']}): {dark_ratio*100}%")
+                self.logger.info(
+                    f"Image is not blocked ({cam['name']}): {dark_ratio*100}%"
+                )
                 continue
 
-            self.logger.info(f"Image is blocked ({cam['name']}): {dark_ratio*100}%. Cleaning!")
+            self.logger.info(
+                f"Image is blocked ({cam['name']}): {dark_ratio*100}%. Cleaning!"
+            )
             self._after("clean", 0, self.clean)
             time.sleep(revisitTime)
 
@@ -1854,7 +1945,10 @@ class EmergentInstrument:
         self.startStopButton.state(["disabled"])
         self.CleanButton.state(["disabled"])
         for cam in self.wiperCameras:
-            self.logger.info("Cleaning camera %s using port %s" % (cam["name"], cam["serialPortWiper"]))
+            self.logger.info(
+                "Cleaning camera %s using port %s"
+                % (cam["name"], cam["serialPortWiper"])
+            )
 
         if self.running.get().startswith("Running"):
             self.quit()
@@ -1979,6 +2073,22 @@ class GUI(object):
         status.pack(side=tk.LEFT, pady=6, padx=(6, 0))
 
         self.appsConfigFrame = config
+
+        # System health fields (DHCP / NIC / PTP), see _pollHealth(). Created here and NOT in
+        # buildApps(): they do not depend on the deployment YAML, so destroyApps() must not
+        # touch them. Packed in reversed order so the strip reads "DHCP NIC PTP" left to right.
+        self.healthWidgets = {}
+        self.healthTooltips = {}
+        self.healthStates = (
+            {}
+        )  # last seen state per check, for change logging in _pollHealth
+        for check, label in reversed(HEALTHLABELS):
+            widget = ttk.Label(config, text=label, background="gray")
+            widget.pack(side=tk.RIGHT, pady=6, padx=6)
+            self.healthWidgets[check] = widget
+            self.healthTooltips[check] = ToolTip(widget)
+        self.root.after(1000, self._pollHealth)
+
         self.autopilot = tk.IntVar()
         self.apps = []
         self.triggerWidgets = []
@@ -2010,7 +2120,9 @@ class GUI(object):
 
         sdk = self.configuration.get("sdk", "teledyne")
         if sdk not in ("teledyne", "emergent"):
-            raise ValueError("configuration['sdk'] must be 'teledyne' or 'emergent', got %s" % sdk)
+            raise ValueError(
+                "configuration['sdk'] must be 'teledyne' or 'emergent', got %s" % sdk
+            )
 
         # Every key an app is about to index into self.configuration with, checked up front:
         # read_settings() returns {} for a missing/broken YAML (it already reported that), and
@@ -2090,7 +2202,9 @@ class GUI(object):
 
                 writeHTML(self.triggerHtmlFile, string, "yellow")
 
-                self.loggerRoot.info("STARTING polling for %s trigger" % externalTrigger)
+                self.loggerRoot.info(
+                    "STARTING polling for %s trigger" % externalTrigger
+                )
 
                 # Scheduled on the Tk main thread rather than started as a Thread:
                 # queryExternalTrigger touches Tk widgets (and calls statusWatcher(), which
@@ -2446,7 +2560,8 @@ class GUI(object):
             # The previous fetch for this trigger hasn't come back yet - skip rather than pile
             # up concurrent requests every `interval` seconds against an unresponsive server.
             self.loggerRoot.warning(
-                "queryExternalTrigger: previous request for %s still in flight, skipping" % name
+                "queryExternalTrigger: previous request for %s still in flight, skipping"
+                % name
             )
             return
         self._triggerInFlight[nn] = True
@@ -2555,6 +2670,135 @@ class GUI(object):
         for result in iter_except(self._triggerResultQueue.get_nowait, Empty):
             self._applyTriggerResult(result)
         self.root.after(100, self._pollTriggerResults)
+
+    def _pollHealth(self):
+        """
+        Update the DHCP/NIC/PTP health fields from /run/visss/health.json (written every 60 s by
+        scripts/visss_health.py, run by systemd's visss_health.timer - see that script for the
+        exact contract). The file is tiny tmpfs JSON, so reading it on the Tk main thread every
+        10 s is fine. Colour code: green = ok, red = failed, gray = not configured on this
+        machine (state "na"); a file older than HEALTHMAXAGE means the checker itself stopped
+        running (all fields red, "<NAME>: stale"); a missing or unparsable file means no data
+        (all fields gray, tooltip "no health data"). Must never raise - a broken health file
+        must never take the GUI down - and keeps working when the health timer is not installed.
+        """
+        try:
+            self._pollHealthInner()
+        except tk.TclError:
+            # The window is going away - stop polling instead of rescheduling on a dead root.
+            return
+        except Exception:
+            self.loggerRoot.error("health polling failed", exc_info=True)
+        self.root.after(10000, self._pollHealth)
+
+    def _pollHealthInner(self):
+        """
+        One health poll: read+parse HEALTHFILE, colour the fields, log state changes, mirror the
+        state to {outdir}/health.html. All widget/log work happens on the Tk main thread.
+        """
+        try:
+            with open(HEALTHFILE) as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            data = None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("checks"), dict)
+            or not isinstance(data.get("timestamp"), (int, float))
+        ):
+            states = {
+                check: ("gray", label, "no health data", "nodata", "no health data")
+                for check, label in HEALTHLABELS
+            }
+            htmlColor = "gray"
+        elif time.time() - data["timestamp"] > HEALTHMAXAGE:
+            states = {
+                check: (
+                    "red",
+                    "%s: stale" % label,
+                    "health check not running",
+                    "stale",
+                    "health check not running",
+                )
+                for check, label in HEALTHLABELS
+            }
+            htmlColor = "red"
+        else:
+            states = {}
+            htmlColor = "green"
+            for check, label in HEALTHLABELS:
+                entry = data["checks"].get(check)
+                state = entry.get("state") if isinstance(entry, dict) else None
+                message = entry.get("message") if isinstance(entry, dict) else ""
+                if state == "fail":
+                    states[check] = (
+                        "red",
+                        label,
+                        "%s: %s" % (label, message),
+                        "fail",
+                        message,
+                    )
+                    htmlColor = "red"
+                elif state == "ok":
+                    states[check] = (
+                        "green",
+                        label,
+                        "%s: %s" % (label, message),
+                        "ok",
+                        message,
+                    )
+                else:
+                    # "na" (or an unknown state): not configured on this machine, gray.
+                    states[check] = (
+                        "gray",
+                        label,
+                        "%s: %s" % (label, message),
+                        "na",
+                        message,
+                    )
+        for check, label in HEALTHLABELS:
+            color, text, tooltip, logState, message = states[check]
+            self.healthWidgets[check].config(background=color, text=text)
+            self.healthTooltips[check].settext(tooltip)
+            self._logHealthChange(check, logState, message)
+        self._writeHealthHtml(htmlColor, states)
+
+    def _logHealthChange(self, check, newState, message):
+        """
+        Log a health check's state change (compared with the previous poll): warning when it
+        failed, info otherwise, always including the full message.
+        """
+        oldState = self.healthStates.get(check)
+        if oldState == newState:
+            return
+        self.healthStates[check] = newState
+        text = "health: %s%s: %s" % (
+            "" if oldState is None else "%s -> " % oldState,
+            newState,
+            message,
+        )
+        if newState == "fail":
+            self.loggerRoot.warning(text)
+        else:
+            self.loggerRoot.info(text)
+
+    def _writeHealthHtml(self, htmlColor, states):
+        """
+        Mirror the health state onto the same web status pages as the existing status.html
+        files, so the health fields are also visible when no GUI is running. Skipped when no
+        outdir is configured (before a deployment YAML is loaded).
+        """
+        outdir = self.configuration.get("outdir")
+        if not outdir:
+            return
+        try:
+            lines = ["health check, %s" % time.strftime("%Y-%m-%d %H:%M:%S")]
+            for check, label in HEALTHLABELS:
+                _, _, _, logState, message = states[check]
+                lines.append("%-9s %-6s %s" % (check, logState, message))
+            writeHTML("%s/health.html" % outdir, "\n".join(lines), htmlColor)
+        except Exception as exception:
+            self.loggerRoot.warning("cannot write health.html: %s" % exception)
 
     def _applyTriggerResult(self, result):
         """
