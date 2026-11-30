@@ -96,9 +96,55 @@ LOGFORMAT = "%(asctime)s: %(levelname)s: %(name)s:%(message)s"
 HEALTHFILE = "/run/visss/health.json"
 HEALTHMAXAGE = 180
 # check key in health.json -> short label shown in the config frame; packed side=tk.RIGHT in
-# reversed order so they read "DHCP NIC PTP" left to right.
-HEALTHLABELS = (("dhcp", "DHCP"), ("nic_speed", "NIC"), ("ptp", "PTP"))
+# reversed order so they read "DHCP NIC SPEED PTP" left to right.
+HEALTHLABELS = (("dhcp", "DHCP"), ("nic_speed", "NIC SPEED"), ("ptp", "PTP"))
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
+
+# The per-camera "interface" key in the deployment YAML may be a variable name from
+# VISSS_INTERFACES.env (preferred: NIC names are then defined in exactly one place, the same
+# file the PTP systemd units read) or a plain NIC name (enp4s0), which is used unchanged.
+DEFAULT_ENV_FILE = "/home/visss/VISSS_INTERFACES.env"
+
+
+def _parse_env_file(text):
+    """Parse simple KEY=VALUE lines, ignoring blank lines and # comments."""
+    result = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        result[key.strip()] = value.strip()
+    return result
+
+
+def resolve_interface(value, env_path=DEFAULT_ENV_FILE, log=None):
+    """
+    Return the NIC name to use for `value`: if `value` names a key in the env file, that key's
+    value, otherwise `value` unchanged. A missing env file or an unknown key is a warning
+    (through `log`, default stderr), never an error.
+
+    NOTE: a copy of this function lives in scripts/visss_health.py (the systemd health check
+    resolves the same per-camera "interface" key). The two must not import each other (the
+    health check runs as root with the system python, the GUI as the user) - keep them in sync.
+    """
+
+    def _warn(message):
+        if log is not None:
+            log(message)
+        else:
+            print("warning: %s" % message, file=sys.stderr)
+
+    try:
+        with open(env_path) as handle:
+            env = _parse_env_file(handle.read())
+    except OSError as exception:
+        _warn("cannot read %s, using %r unchanged: %s" % (env_path, value, exception))
+        return value
+    if value in env:
+        return env[value]
+    _warn("%r is not a variable in %s, using it as a NIC name" % (value, env_path))
+    return value
 
 
 def add_bool(self, node):
@@ -454,7 +500,9 @@ class runCpp:
             f"{self.rootpath}/launch_visss_data_acquisition.sh",
             f"--SERIAL={self.cameraConfig['serialnumber']}",
             f"--FOLLOWERMODE={self.cameraConfig['follower']}",
-            f"--INTERFACE={self.cameraConfig['interface']}",
+            # interface may be a VISSS_INTERFACES.env variable name (preferred) or a plain NIC
+            # name - resolve_interface() maps either to the actual NIC for the binary.
+            f"--INTERFACE={resolve_interface(self.cameraConfig['interface'], log=self.logger.warning)}",
             f"--MAXMTU={self.configuration['maxmtu']}",
             f"--LIVERATIO={self.configuration['liveratio']}",
             f"--ENCODING={self.configuration['encoding'].replace(' ','@')}",
@@ -1054,6 +1102,10 @@ class EmergentInstrument:
     - No NIC/MTU tuning and no --nopreview: NIC tuning is handled by another program now, and
       omitting --nopreview lets the binary's own cv::imshow live window show, matching the old
       pipeline's real (not JPEG-file) live view.
+    - A camera entry's optional "interface" and "nicSpeed" keys are for the system health check
+      only (scripts/visss_health.py resolves and checks them): they are never passed to the
+      binary here - Emergent cameras are auto-discovered by the server process, there is no
+      per-camera interface selection.
     - Python-side crash-restart loop (start()/_spawn()) instead of bash's `sleep 5` for(;;) loop,
       since there's no bash layer to own it anymore.
     - update()'s log-line labeling uses "Camera<serial>" instead of runCpp's "StorageThread<N>":

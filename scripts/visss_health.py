@@ -17,11 +17,11 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
       "hostname": "visss3-leader",
       "checks": {
         "dhcp":      {"state": "ok",   "message": "isc-dhcp-server: active, listening on UDP 67"},
-        "nic_speed": {"state": "fail", "message": "LEADER_NIC_VISSS (enp4s0): 1000 Mb/s, expected 5000"},
+        "nic_speed": {"state": "fail", "message": "visss3_leader (enp4s0): 1000 Mb/s, expected 5000"},
         "ptp":       {"state": "na",   "message": "no visss_ptp_*/visss_sync_* units enabled"}
       },
       "details": [
-        {"check": "nic_speed", "name": "LEADER_NIC_VISSS (enp4s0)", "state": "fail",
+        {"check": "nic_speed", "name": "visss3_leader (enp4s0)", "state": "fail",
          "message": "1000 Mb/s, expected 5000"}
       ]
     }
@@ -29,8 +29,19 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
 Several details are combined into one check: any fail -> fail (the check's message lists all
 failing items, "; "-separated), else any ok -> ok, else na.
 
+Configuration sources - each value is set in exactly one place:
+- NIC names: only in the env file (VISSS_INTERFACES.env); the PTP systemd units need them there,
+  and resolve_interface() maps a camera's "interface" value (a variable name from that file -
+  preferred - or a plain NIC name, which is used unchanged) to the actual NIC.
+- Expected NIC speed (per camera "nicSpeed") and the PTP offset limit (top-level
+  "ptpMaxOffsetNs", default 10000): only in the deployment YAML - the file "configFile" in the
+  settings file (--settings) points to, i.e. the same YAML the GUI has loaded (re-read on every
+  run, so the checks follow whichever YAML the GUI currently has). The PTP checks themselves
+  keep using the systemd units, which read the env file.
+
 Usage:
-    visss_health.py [--env /home/visss/VISSS_INTERFACES.env] [--out /run/visss/health.json]
+    visss_health.py [--settings /home/visss/.visss.yaml]
+                    [--env /home/visss/VISSS_INTERFACES.env] [--out /run/visss/health.json]
                     [--print]
 """
 
@@ -44,7 +55,13 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
+try:
+    import yaml
+except ImportError:  # keep the rest of the checks alive, see load_yaml_file()
+    yaml = None
+
 DEFAULT_ENV_FILE = "/home/visss/VISSS_INTERFACES.env"
+DEFAULT_SETTINGS_FILE = "/home/visss/.visss.yaml"
 DEFAULT_OUT_FILE = "/run/visss/health.json"
 HEALTH_VERSION = 1
 COMMAND_TIMEOUT = 10
@@ -99,6 +116,116 @@ def parse_env_file(text: str) -> Dict[str, str]:
         key, _, value = line.partition("=")
         result[key.strip()] = value.strip()
     return result
+
+
+def _warn(message: str) -> None:
+    """One warning line to stderr (goes to the journal when run by systemd)."""
+    print("visss_health: warning: %s" % message, file=sys.stderr)
+
+
+def _load_env(env_path: str) -> Tuple[Dict[str, str], Optional[str]]:
+    """Read and parse the env file: (env, None) on success, ({}, error) otherwise - with a
+    warning printed, never an exception (the checks must survive a missing env file)."""
+    try:
+        with open(env_path) as handle:
+            return parse_env_file(handle.read()), None
+    except OSError as exception:
+        _warn("cannot read %s: %s" % (env_path, exception))
+        return {}, str(exception)
+
+
+def resolve_interface(value: str, env_path: str = DEFAULT_ENV_FILE) -> str:
+    """Return the NIC name to use for `value`: if `value` names a key in the env file, that
+    key's value, otherwise `value` unchanged - so deployment YAMLs with plain NIC names
+    (enp4s0) keep working. A missing env file or an unknown key is a warning, never an error.
+
+    NOTE: a copy of this function lives in
+    data-acquisition-emergent/launch_visss_data_acquisition.py (runCpp uses it when building
+    the Teledyne --INTERFACE= argument). The two must not import each other (this script runs
+    as root with the system python, the GUI as the user) - keep them in sync.
+    """
+    env, error = _load_env(env_path)
+    if error is not None:
+        return value  # _load_env() already warned about the unreadable file
+    if value in env:
+        return env[value]
+    _warn("%r is not a variable in %s, using it as a NIC name" % (value, env_path))
+    return value
+
+
+def load_yaml_file(path: str) -> Tuple[Optional[object], Optional[str]]:
+    """Load a YAML file: (data, None) on success, (None, error) otherwise. Needs PyYAML
+    (python3-yaml); without it every YAML-dependent check degrades to na, see
+    load_deployment()."""
+    if yaml is None:
+        return None, "PyYAML is not installed for the system python (python3-yaml)"
+    try:
+        with open(path) as handle:
+            return yaml.safe_load(handle), None
+    except (OSError, yaml.YAMLError) as exception:
+        return None, str(exception)
+
+
+def load_deployment(
+    settings_path: str,
+) -> Tuple[List[dict], int, Optional[Tuple[str, str]]]:
+    """Load the settings file and the deployment YAML its configFile points to.
+
+    Returns (cameras, ptp_max_offset_ns, problem):
+    - cameras: every entry of the deployment YAML's camera list that has BOTH an `interface`
+      and a `nicSpeed` key - the only ones the nic_speed check looks at;
+    - ptp_max_offset_ns: the deployment YAML's top-level ptpMaxOffsetNs, or the default (also
+      the fallback whenever the deployment YAML is not loadable);
+    - problem: None, or a (state, message) tuple for the nic_speed check:
+      ("na", ...) when there is no configuration to follow at all (settings file
+      missing/unreadable/invalid, no configFile key in it) or no camera has both keys, and
+      ("fail", <the error>) when the configured deployment YAML cannot be read or parsed.
+    """
+    cameras: List[dict] = []
+    max_offset_ns = DEFAULT_PTP_MAX_OFFSET_NS
+    settings, error = load_yaml_file(settings_path)
+    if error is not None or not isinstance(settings, dict):
+        return (
+            cameras,
+            max_offset_ns,
+            (
+                "na",
+                "settings file %s missing, unreadable or invalid%s"
+                % (settings_path, ": %s" % error if error else ""),
+            ),
+        )
+    config_path = settings.get("configFile")
+    if not config_path:
+        return cameras, max_offset_ns, ("na", "no configFile in %s" % settings_path)
+    deployment, error = load_yaml_file(config_path)
+    if error is not None:
+        return cameras, max_offset_ns, ("fail", "%s: %s" % (config_path, error))
+    if not isinstance(deployment, dict):
+        return cameras, max_offset_ns, ("fail", "%s: not a YAML mapping" % config_path)
+    try:
+        max_offset_ns = int(deployment["ptpMaxOffsetNs"])
+    except (KeyError, TypeError, ValueError):
+        pass  # absent or invalid: keep the default
+    raw_cameras = deployment.get("camera")
+    if isinstance(raw_cameras, list):
+        cameras = [
+            camera
+            for camera in raw_cameras
+            if isinstance(camera, dict)
+            and camera.get("interface") is not None
+            and camera.get("nicSpeed") is not None
+        ]
+    if not cameras:
+        return (
+            cameras,
+            max_offset_ns,
+            (
+                "na",
+                "no camera in %s has both an interface and a nicSpeed key"
+                % config_path,
+            ),
+        )
+    return cameras, max_offset_ns, None
 
 
 def parse_ptp4l_state(lines: List[str]) -> Optional[str]:
@@ -228,50 +355,39 @@ def read_sysfs(path: str) -> Optional[str]:
 
 
 def check_nic_speed(
-    env: Dict[str, str], env_error: Optional[str] = None
+    cameras: List[dict], env_path: str = DEFAULT_ENV_FILE
 ) -> List[Dict[str, str]]:
-    """One detail per <VAR>_SPEED key: the NIC named by <VAR> exists, is up, and negotiated at
-    least the expected speed."""
-    if env_error is not None:
-        return [
-            make_detail(
-                "nic_speed", "nic_speed", "na", "env file unreadable: %s" % env_error
-            )
-        ]
+    """One detail per camera that has both `interface` and `nicSpeed` in the deployment YAML:
+    the resolved NIC exists, is up, and negotiated at least nicSpeed. `interface` may be a
+    variable name from the env file (preferred) or a plain NIC name (see
+    resolve_interface())."""
+    env, _ = _load_env(env_path)
     details = []
-    for key in sorted(env):
-        if not key.endswith("_SPEED"):
-            continue
-        variable = key[: -len("_SPEED")]
-        nic = env.get(variable, "")
-        name = "%s (%s)" % (variable, nic) if nic else key
+    for camera in cameras:
+        value = str(camera.get("interface", ""))
         try:
-            expected = int(env[key])
-        except ValueError:
+            expected = int(camera["nicSpeed"])
+        except (TypeError, ValueError):
             details.append(
                 make_detail(
                     "nic_speed",
-                    name,
+                    str(camera.get("name") or value),
                     "fail",
-                    "%s=%s is not an integer" % (key, env[key]),
+                    "nicSpeed=%r is not an integer" % (camera.get("nicSpeed"),),
                 )
             )
             continue
-        if not nic:
-            details.append(
-                make_detail(
-                    "nic_speed",
-                    name,
-                    "fail",
-                    "%s is set but %s is not defined" % (key, variable),
-                )
-            )
-            continue
+        from_variable = value in env
+        nic = resolve_interface(value, env_path)
+        label = str(camera.get("name") or value)
+        name = label if label == nic else "%s (%s)" % (label, nic)
         operstate = read_sysfs("/sys/class/net/%s/operstate" % nic)
         if operstate is None:
-            details.append(
-                make_detail("nic_speed", name, "fail", "%s does not exist" % nic)
-            )
+            if from_variable:
+                message = "interface %s (from %s) not found" % (nic, value)
+            else:
+                message = "interface %s not found" % nic
+            details.append(make_detail("nic_speed", name, "fail", message))
             continue
         if operstate != "up":
             details.append(
@@ -307,15 +423,6 @@ def check_nic_speed(
             )
         else:
             details.append(make_detail("nic_speed", name, "ok", "%d Mb/s" % speed))
-    if not details:
-        return [
-            make_detail(
-                "nic_speed",
-                "nic_speed",
-                "na",
-                "no *_SPEED keys in the env file, NICs are not checked",
-            )
-        ]
     return details
 
 
@@ -505,14 +612,26 @@ def last_line_matching(lines: List[str], pattern: "re.Pattern[str]") -> str:
 
 
 def collect(
-    env: Dict[str, str], env_error: Optional[str], max_offset_ns: int
+    cameras: List[dict],
+    nic_problem: Optional[Tuple[str, str]],
+    max_offset_ns: int,
+    env_path: str,
 ) -> Tuple[float, List[Dict[str, str]]]:
     """Run all checks, returning (timestamp, details). An exception in a check becomes a fail
-    detail instead of a crash."""
+    detail instead of a crash. nic_problem is load_deployment()'s (state, message) for the
+    nic_speed check when the configuration itself is the problem (na/fail), else None.
+    """
     now = time.time()
+
+    def _nic():
+        if nic_problem is not None:
+            state, message = nic_problem
+            return [make_detail("nic_speed", "nic_speed", state, message)]
+        return check_nic_speed(cameras, env_path)
+
     checks = (
         ("dhcp", check_dhcp),
-        ("nic_speed", lambda: check_nic_speed(env, env_error)),
+        ("nic_speed", _nic),
         ("ptp", lambda: check_ptp(max_offset_ns)),
     )
     details: List[Dict[str, str]] = []
@@ -593,6 +712,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="VISSS health check: DHCP server, NIC link speed, PTP."
     )
     parser.add_argument(
+        "--settings",
+        default=DEFAULT_SETTINGS_FILE,
+        help=(
+            "GUI settings file whose configFile key points at the deployment YAML"
+            " (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
         "--env",
         default=DEFAULT_ENV_FILE,
         help="interface env file (default: %(default)s)",
@@ -610,20 +737,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    env: Dict[str, str] = {}
-    env_error = None
-    try:
-        with open(args.env) as handle:
-            env = parse_env_file(handle.read())
-    except OSError as exception:
-        env_error = str(exception)
-
-    try:
-        max_offset_ns = int(env["VISSS_PTP_MAX_OFFSET_NS"])
-    except (KeyError, ValueError):
-        max_offset_ns = DEFAULT_PTP_MAX_OFFSET_NS
-
-    now, details = collect(env, env_error, max_offset_ns)
+    cameras, max_offset_ns, nic_problem = load_deployment(args.settings)
+    now, details = collect(cameras, nic_problem, max_offset_ns, args.env)
     result = build_result(now, details)
 
     if args.print_json:

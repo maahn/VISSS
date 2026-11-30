@@ -8,6 +8,8 @@ exists there - the format is the same "master offset <ns> s<n> ..." report).
 Run with: python3 scripts/test_visss_health.py
 """
 
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -224,67 +226,224 @@ class BuildResultTest(unittest.TestCase):
             self.assertEqual(result["checks"][check]["state"], "na")
 
 
-class CheckNicSpeedTest(unittest.TestCase):
-    def test_env_error_gives_na(self):
-        details = visss_health.check_nic_speed({}, env_error="permission denied")
-        self.assertEqual(details[0]["state"], "na")
-
-    def test_no_speed_keys_gives_na(self):
-        details = visss_health.check_nic_speed({"LEADER_NIC_VISSS": "enp4s0"})
-        self.assertEqual(details[0]["state"], "na")
-
-    def test_speed_key_without_nic_fails(self):
-        details = visss_health.check_nic_speed({"LEADER_NIC_VISSS_SPEED": "5000"})
-        self.assertEqual(details[0]["state"], "fail")
-        self.assertIn("LEADER_NIC_VISSS is not defined", details[0]["message"])
-
-    def test_non_integer_speed_fails(self):
-        details = visss_health.check_nic_speed(
-            {"LEADER_NIC_VISSS": "enp4s0", "LEADER_NIC_VISSS_SPEED": "fast"}
-        )
-        self.assertEqual(details[0]["state"], "fail")
-        self.assertIn("not an integer", details[0]["message"])
-
-    def _with_sysfs(self, operstate, speed):
-        def fake_read_sysfs(path):
-            if path.endswith("/operstate"):
-                return operstate
-            if path.endswith("/speed"):
-                return speed
-            return None
-
-        with mock.patch.object(visss_health, "read_sysfs", side_effect=fake_read_sysfs):
-            return visss_health.check_nic_speed(
-                {"LEADER_NIC_VISSS": "enp4s0", "LEADER_NIC_VISSS_SPEED": "5000"}
+class ResolveInterfaceTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.env_path = os.path.join(self._tmp.name, "VISSS_INTERFACES.env")
+        with open(self.env_path, "w") as handle:
+            handle.write(
+                "# comment\nLEADER_NIC_VISSS=enp4s0\nFOLLOWER_NIC_VISSS = enp8s0\n"
             )
 
-    def test_healthy_nic_is_ok(self):
-        details = self._with_sysfs("up", "5000")
-        self.assertEqual(details[0]["state"], "ok")
-        self.assertEqual(details[0]["name"], "LEADER_NIC_VISSS (enp4s0)")
-        self.assertEqual(details[0]["message"], "5000 Mb/s")
+    def test_variable_name_resolves_through_the_env_file(self):
+        with mock.patch.object(visss_health, "_warn") as warn:
+            self.assertEqual(
+                visss_health.resolve_interface("LEADER_NIC_VISSS", self.env_path),
+                "enp4s0",
+            )
+        warn.assert_not_called()
 
-    def test_degraded_speed_fails_with_the_contract_message(self):
-        combined = visss_health.combine_check(self._with_sysfs("up", "1000"))
-        self.assertEqual(combined["state"], "fail")
+    def test_plain_nic_name_is_used_unchanged(self):
+        # A plain NIC name is not a key in the env file: used unchanged, but with a warning
+        # (the docs recommend variable names so NIC names live only in the env file).
+        with mock.patch.object(visss_health, "_warn") as warn:
+            self.assertEqual(
+                visss_health.resolve_interface("enp4s0", self.env_path), "enp4s0"
+            )
+        (message,), _ = warn.call_args
+        self.assertIn("enp4s0", message)
+
+    def test_unknown_variable_warns_and_is_used_unchanged(self):
+        with mock.patch.object(visss_health, "_warn") as warn:
+            self.assertEqual(
+                visss_health.resolve_interface("NO_SUCH_VAR", self.env_path),
+                "NO_SUCH_VAR",
+            )
+        (message,), _ = warn.call_args
+        self.assertIn("NO_SUCH_VAR", message)
+
+    def test_missing_env_file_warns_and_is_used_unchanged(self):
+        missing = os.path.join(self._tmp.name, "does-not-exist.env")
+        with mock.patch.object(visss_health, "_warn") as warn:
+            self.assertEqual(
+                visss_health.resolve_interface("LEADER_NIC_VISSS", missing),
+                "LEADER_NIC_VISSS",
+            )
+        (message,), _ = warn.call_args
+        self.assertIn("cannot read", message)
+
+
+class LoadDeploymentTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.settings_path = os.path.join(self._tmp.name, ".visss.yaml")
+
+    def _write(self, name, text):
+        path = os.path.join(self._tmp.name, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def test_missing_settings_file_gives_na(self):
+        cameras, max_offset, problem = visss_health.load_deployment(
+            os.path.join(self._tmp.name, "nope.yaml")
+        )
         self.assertEqual(
-            combined["message"], "LEADER_NIC_VISSS (enp4s0): 1000 Mb/s, expected 5000"
+            (cameras, max_offset), ([], visss_health.DEFAULT_PTP_MAX_OFFSET_NS)
+        )
+        self.assertEqual(problem[0], "na")
+
+    def test_settings_without_configfile_gives_na(self):
+        self._write(self.settings_path, "other: thing\n")
+        _, _, problem = visss_health.load_deployment(self.settings_path)
+        self.assertEqual(problem[0], "na")
+        self.assertIn("no configFile", problem[1])
+
+    def test_unreadable_deployment_yaml_gives_fail_with_the_error(self):
+        config_path = self._write("deploy.yaml", "camera: [unclosed\n")
+        self._write(self.settings_path, "configFile: %s\n" % config_path)
+        _, _, problem = visss_health.load_deployment(self.settings_path)
+        self.assertEqual(problem[0], "fail")
+        self.assertIn(config_path, problem[1])
+
+    def test_camera_without_nicspeed_is_not_checked(self):
+        config_path = self._write(
+            "deploy.yaml",
+            "ptpMaxOffsetNs: 25000\n"
+            "camera:\n"
+            "- name: a\n"
+            "  interface: enp4s0\n"
+            "- name: b\n"
+            "  interface: enp8s0\n"
+            "  nicSpeed: 1000\n",
+        )
+        self._write(self.settings_path, "configFile: %s\n" % config_path)
+        cameras, max_offset, problem = visss_health.load_deployment(self.settings_path)
+        self.assertIsNone(problem)
+        self.assertEqual(max_offset, 25000)
+        self.assertEqual([camera["name"] for camera in cameras], ["b"])
+
+    def test_no_camera_with_both_keys_gives_na(self):
+        config_path = self._write(
+            "deploy.yaml", "camera:\n- name: a\n  interface: enp4s0\n"
+        )
+        self._write(self.settings_path, "configFile: %s\n" % config_path)
+        cameras, _, problem = visss_health.load_deployment(self.settings_path)
+        self.assertEqual(cameras, [])
+        self.assertEqual(problem[0], "na")
+        self.assertIn("no camera", problem[1])
+
+    def test_one_camera_at_5000_and_one_at_1000(self):
+        config_path = self._write(
+            "deploy.yaml",
+            "camera:\n"
+            "- name: leader\n"
+            "  interface: LEADER_NIC_VISSS\n"
+            "  nicSpeed: 5000\n"
+            "- name: follower\n"
+            "  interface: enp7s0\n"
+            "  nicSpeed: 1000\n",
+        )
+        self._write(self.settings_path, "configFile: %s\n" % config_path)
+        cameras, max_offset, problem = visss_health.load_deployment(self.settings_path)
+        self.assertIsNone(problem)
+        self.assertEqual(max_offset, visss_health.DEFAULT_PTP_MAX_OFFSET_NS)
+        self.assertEqual([camera["nicSpeed"] for camera in cameras], [5000, 1000])
+
+    def test_invalid_ptpmaxoffsetns_falls_back_to_the_default(self):
+        config_path = self._write(
+            "deploy.yaml",
+            "ptpMaxOffsetNs: fast\n"
+            "camera:\n"
+            "- name: a\n"
+            "  interface: enp4s0\n"
+            "  nicSpeed: 5000\n",
+        )
+        self._write(self.settings_path, "configFile: %s\n" % config_path)
+        _, max_offset, problem = visss_health.load_deployment(self.settings_path)
+        self.assertEqual(max_offset, visss_health.DEFAULT_PTP_MAX_OFFSET_NS)
+        self.assertIsNone(problem)
+
+
+class CheckNicSpeedTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.env_path = os.path.join(self._tmp.name, "VISSS_INTERFACES.env")
+        with open(self.env_path, "w") as handle:
+            handle.write("LEADER_NIC_VISSS=enp4s0\nFOLLOWER_NIC_VISSS=enp8s0\n")
+
+    def _with_sysfs(self, cameras, states):
+        """Run check_nic_speed with stubbed sysfs: states is {nic: (operstate, speed)}."""
+
+        def fake_read_sysfs(path):
+            for nic, (operstate, speed) in states.items():
+                if path == "/sys/class/net/%s/operstate" % nic:
+                    return operstate
+                if path == "/sys/class/net/%s/speed" % nic:
+                    return speed
+            return None
+
+        with mock.patch.object(
+            visss_health, "read_sysfs", side_effect=fake_read_sysfs
+        ), mock.patch.object(visss_health, "_warn"):
+            return visss_health.check_nic_speed(cameras, self.env_path)
+
+    def test_healthy_nics_at_different_speeds_are_ok(self):
+        cameras = [
+            {"name": "leader", "interface": "LEADER_NIC_VISSS", "nicSpeed": 5000},
+            {"name": "follower", "interface": "enp7s0", "nicSpeed": 1000},
+        ]
+        details = self._with_sysfs(
+            cameras, {"enp4s0": ("up", "5000"), "enp7s0": ("up", "1000")}
+        )
+        self.assertEqual([detail["state"] for detail in details], ["ok", "ok"])
+        self.assertEqual(details[0]["name"], "leader (enp4s0)")
+        self.assertEqual(details[0]["message"], "5000 Mb/s")
+        self.assertEqual(details[1]["name"], "follower (enp7s0)")
+
+    def test_resolved_variable_nic_not_found_names_the_variable(self):
+        cameras = [
+            {"name": "leader", "interface": "LEADER_NIC_VISSS", "nicSpeed": 5000}
+        ]
+        details = self._with_sysfs(cameras, {})
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertEqual(
+            details[0]["message"], "interface enp4s0 (from LEADER_NIC_VISSS) not found"
         )
 
-    def test_missing_nic_fails(self):
-        details = self._with_sysfs(None, None)
-        self.assertEqual(details[0]["state"], "fail")
-        self.assertIn("does not exist", details[0]["message"])
+    def test_plain_nic_not_found(self):
+        cameras = [{"name": "leader", "interface": "enp99", "nicSpeed": 5000}]
+        details = self._with_sysfs(cameras, {})
+        self.assertEqual(details[0]["message"], "interface enp99 not found")
+
+    def test_degraded_speed_fails_with_the_contract_message(self):
+        cameras = [{"name": "visss2_leader", "interface": "enp4s0", "nicSpeed": 5000}]
+        combined = visss_health.combine_check(
+            self._with_sysfs(cameras, {"enp4s0": ("up", "1000")})
+        )
+        self.assertEqual(combined["state"], "fail")
+        self.assertEqual(
+            combined["message"], "visss2_leader (enp4s0): 1000 Mb/s, expected 5000"
+        )
 
     def test_down_nic_fails(self):
-        details = self._with_sysfs("down", "-1")
-        self.assertEqual(details[0]["state"], "fail")
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 5000}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("down", "-1")})
         self.assertIn("is down, expected up", details[0]["message"])
 
     def test_unreadable_speed_fails(self):
-        details = self._with_sysfs("up", "Invalid argument")
-        self.assertEqual(details[0]["state"], "fail")
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 5000}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "Invalid argument")})
         self.assertIn("speed unreadable", details[0]["message"])
+
+    def test_non_integer_nicspeed_fails(self):
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": "fast"}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "5000")})
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("not an integer", details[0]["message"])
 
 
 class PrintStateChangesTest(unittest.TestCase):
