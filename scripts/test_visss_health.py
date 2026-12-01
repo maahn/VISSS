@@ -192,6 +192,22 @@ class CombineCheckTest(unittest.TestCase):
         self.assertEqual(combined["message"], "nothing to check")
         self.assertEqual((combined["ok"], combined["total"]), (0, 0))
 
+    def test_warn_beats_ok_but_not_fail(self):
+        combined = visss_health.combine_check(
+            [self.detail("a", "warn", "one step down"), self.detail("b", "ok", "fine")]
+        )
+        self.assertEqual(combined["state"], "warn")
+        self.assertEqual(combined["message"], "a: one step down")
+        self.assertEqual((combined["ok"], combined["total"]), (1, 2))
+        combined = visss_health.combine_check(
+            [
+                self.detail("a", "warn", "one step down"),
+                self.detail("b", "fail", "down"),
+            ]
+        )
+        self.assertEqual(combined["state"], "fail")
+        self.assertEqual((combined["ok"], combined["total"]), (0, 2))
+
     def test_na_details_are_not_counted(self):
         combined = visss_health.combine_check(
             [self.detail("a", "ok", "fine"), self.detail("b", "na", "not configured")]
@@ -222,7 +238,7 @@ class BuildResultTest(unittest.TestCase):
             ),
         ]
         result = visss_health.build_result(123.0, details)
-        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["version"], visss_health.HEALTH_VERSION)
         self.assertEqual(result["timestamp"], 123.0)
         self.assertEqual(result["checks"]["dhcp"]["state"], "ok")
         self.assertEqual(result["checks"]["nic_speed"]["state"], "fail")
@@ -437,6 +453,28 @@ class CheckNicSpeedTest(unittest.TestCase):
         self.assertEqual(
             combined["message"], "visss2_leader (enp4s0): 1000 Mb/s, expected 5000"
         )
+
+    def test_one_step_below_warns_with_the_contract_message(self):
+        cameras = [{"name": "visss3_leader", "interface": "enp4s0", "nicSpeed": 5000}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "2500")})
+        self.assertEqual([detail["state"] for detail in details], ["warn"])
+        combined = visss_health.combine_check(details)
+        self.assertEqual(combined["state"], "warn")
+        self.assertEqual(
+            combined["message"],
+            "visss3_leader (enp4s0): 2500 Mb/s, expected 5000 (one step down)",
+        )
+
+    def test_one_step_below_a_lower_expected_speed_also_warns(self):
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 2500}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "1000")})
+        self.assertEqual(details[0]["state"], "warn")
+        self.assertEqual(details[0]["message"], "1000 Mb/s, expected 2500 (one step down)")
+
+    def test_non_standard_expected_speed_has_no_warn_step(self):
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 100}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "10")})
+        self.assertEqual(details[0]["state"], "fail")
 
     def test_down_nic_fails(self):
         cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 5000}]

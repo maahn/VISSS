@@ -9,11 +9,11 @@ import anything from the launcher and must never crash: every external command r
 run_cmd() with a timeout, every check is wrapped in try/except, and an unexpected exception
 becomes a "fail" detail instead of a traceback.
 
-The written contract (state is exactly one of "ok", "fail", "na"; readers treat the file as
+The written contract (state is exactly one of "ok", "warn", "fail", "na"; readers treat the file as
 stale, i.e. checker broken, if "timestamp" is older than 180 s):
 
     {
-      "version": 1,
+      "version": 2,
       "timestamp": 1764500000.0,
       "hostname": "visss3-leader",
       "checks": {
@@ -29,10 +29,10 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
     }
 
 Several details are combined into one check: any fail -> fail (the check's message lists all
-failing items, "; "-separated), else any ok -> ok, else na. Each check entry also carries
-"ok" and "total": the number of ok details and of ok+fail details (na details are not counted),
-e.g. {"state": "fail", "message": "...", "ok": 1, "total": 2} for two cameras of which one
-fails. The GUI shows them as "CAMERA 1/2" when total > 1.
+failing items, "; "-separated), else any warn -> warn, else any ok -> ok, else na. Each check
+entry also carries "ok" and "total": the number of ok details and of ok+warn+fail details
+(na details are not counted), e.g. {"state": "fail", "message": "...", "ok": 1, "total": 2} for
+two cameras of which one fails. The GUI shows them as "CAMERA 1/2" when total > 1.
 
 The camera check sends a GigE Vision discovery broadcast (GVCP, UDP port 3956) out of each
 camera NIC - the same request lsgev and the vendor SDKs use, but without depending on either SDK,
@@ -78,7 +78,7 @@ except ImportError:  # keep the rest of the checks alive, see load_yaml_file()
 DEFAULT_ENV_FILE = "/home/visss/VISSS_INTERFACES.env"
 DEFAULT_SETTINGS_FILE = "/home/visss/.visss.yaml"
 DEFAULT_OUT_FILE = "/run/visss/health.json"
-HEALTH_VERSION = 1
+HEALTH_VERSION = 2
 COMMAND_TIMEOUT = 10
 # phc2sys/ptp4l print their offset line about once a second; a much older last line means the
 # daemon stopped reporting.
@@ -334,24 +334,36 @@ def parse_offset(lines: List[str], now: float) -> Optional[Tuple[int, str, float
 
 
 def make_detail(check: str, name: str, state: str, message: str) -> Dict[str, str]:
-    """Build one details entry; state must be "ok", "fail" or "na"."""
-    if state not in ("ok", "fail", "na"):
+    """Build one details entry; state must be "ok", "warn", "fail" or "na"."""
+    if state not in ("ok", "warn", "fail", "na"):
         raise ValueError("invalid state %r" % state)
     return {"check": check, "name": name, "state": state, "message": message}
 
 
 def combine_check(details: List[Dict[str, str]]) -> Dict[str, object]:
-    """Combine one check's details into its checks entry: any fail -> fail, else any ok -> ok,
-    else na. The message lists the failing items first ("; "-separated). "ok"/"total" count
-    the ok and the ok+fail details (na details are not counted)."""
+    """Combine one check's details into its checks entry: any fail -> fail, else any warn ->
+    warn, else any ok -> ok, else na. The message lists the failing items first ("; "-separated).
+    "ok"/"total" count the ok and the ok+warn+fail details (na details are not counted)."""
     failures = [detail for detail in details if detail["state"] == "fail"]
+    warnings = [detail for detail in details if detail["state"] == "warn"]
     successes = [detail for detail in details if detail["state"] == "ok"]
-    counts = {"ok": len(successes), "total": len(successes) + len(failures)}
+    counts = {
+        "ok": len(successes),
+        "total": len(successes) + len(warnings) + len(failures),
+    }
     if failures:
         return {
             "state": "fail",
             "message": "; ".join(
                 "%s: %s" % (detail["name"], detail["message"]) for detail in failures
+            ),
+            **counts,
+        }
+    if warnings:
+        return {
+            "state": "warn",
+            "message": "; ".join(
+                "%s: %s" % (detail["name"], detail["message"]) for detail in warnings
             ),
             **counts,
         }
@@ -427,13 +439,30 @@ def read_sysfs(path: str) -> Optional[str]:
         return None
 
 
+# Standard NIC link rates in Mb/s, ascending. If a camera's expected speed ("nicSpeed") is in
+# this list, exactly one step down is a "warn" (the GUI shows yellow) - e.g. 2500 Mb/s while
+# 5000 is desired - and anything lower is a "fail". An expected speed outside the list keeps the
+# old behaviour: anything below it is a "fail".
+NIC_SPEED_STEPS = (1000, 2500, 5000, 10000)
+
+
+def one_step_down(expected: int) -> Optional[int]:
+    """Return the next lower standard NIC speed below `expected` (see NIC_SPEED_STEPS), or None
+    if `expected` is not a standard speed (then every lower speed is a plain "fail")."""
+    if expected in NIC_SPEED_STEPS:
+        index = NIC_SPEED_STEPS.index(expected)
+        return NIC_SPEED_STEPS[index - 1] if index else None
+    return None
+
+
 def check_nic_speed(
     cameras: List[dict], env_path: str = DEFAULT_ENV_FILE
 ) -> List[Dict[str, str]]:
     """One detail per camera that has both `interface` and `nicSpeed` in the deployment YAML:
     the resolved NIC exists, is up, and negotiated at least nicSpeed. `interface` may be a
     variable name from the env file (preferred) or a plain NIC name (see
-    resolve_interface())."""
+    resolve_interface()). One standard step below nicSpeed (see NIC_SPEED_STEPS) is a "warn",
+    anything lower a "fail"."""
     env, _ = _load_env(env_path)
     details = []
     for camera in cameras:
@@ -485,7 +514,19 @@ def check_nic_speed(
                 )
             )
             continue
-        if speed < expected:
+        step_down = one_step_down(expected)
+        if speed >= expected:
+            details.append(make_detail("nic_speed", name, "ok", "%d Mb/s" % speed))
+        elif step_down is not None and speed >= step_down:
+            details.append(
+                make_detail(
+                    "nic_speed",
+                    name,
+                    "warn",
+                    "%d Mb/s, expected %d (one step down)" % (speed, expected),
+                )
+            )
+        else:
             details.append(
                 make_detail(
                     "nic_speed",
@@ -494,8 +535,6 @@ def check_nic_speed(
                     "%d Mb/s, expected %d" % (speed, expected),
                 )
             )
-        else:
-            details.append(make_detail("nic_speed", name, "ok", "%d Mb/s" % speed))
     return details
 
 

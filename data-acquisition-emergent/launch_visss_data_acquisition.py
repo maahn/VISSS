@@ -2784,7 +2784,8 @@ class GUI(object):
         Update the CAMERA/DHCP/NIC/PTP health fields from /run/visss/health.json (written every 60 s by
         scripts/visss_health.py, run by systemd's visss_health.timer - see that script for the
         exact contract). The file is tiny tmpfs JSON, so reading it on the Tk main thread every
-        10 s is fine. Colour code: green = ok, red = failed, gray = not configured on this
+        10 s is fine. Colour code: green = ok, yellow = warn (e.g. NIC link one standard step
+        below the desired speed), red = failed, gray = not configured on this
         machine (state "na"); a file older than HEALTHMAXAGE means the checker itself stopped
         running (all fields red, "<NAME>: stale"); a missing or unparsable file means no data
         (all fields gray, tooltip "no health data"). Must never raise - a broken health file
@@ -2852,6 +2853,16 @@ class GUI(object):
                         message,
                     )
                     htmlColor = "red"
+                elif state == "warn":
+                    states[check] = (
+                        "yellow",
+                        text,
+                        "%s: %s" % (label, message),
+                        "warn",
+                        message,
+                    )
+                    if htmlColor != "red":
+                        htmlColor = "yellow"
                 elif state == "ok":
                     states[check] = (
                         "green",
@@ -2879,7 +2890,7 @@ class GUI(object):
     def _logHealthChange(self, check, newState, message):
         """
         Log a health check's state change (compared with the previous poll): warning when it
-        failed, info otherwise, always including the full message.
+        failed or only warned, info otherwise, always including the full message.
         """
         oldState = self.healthStates.get(check)
         if oldState == newState:
@@ -2890,7 +2901,7 @@ class GUI(object):
             newState,
             message,
         )
-        if newState == "fail":
+        if newState in ("fail", "warn"):
             self.loggerRoot.warning(text)
         else:
             self.loggerRoot.info(text)
