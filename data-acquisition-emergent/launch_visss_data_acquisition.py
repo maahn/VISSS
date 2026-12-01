@@ -103,6 +103,9 @@ HEALTHLABELS = (
     ("nic_speed", "NIC SPEED"),
     ("ptp", "PTP"),
 )
+# Per-camera checks: with more than one camera, the field shows "<LABEL> <ok>/<total>" from
+# health.json's "ok"/"total" counts, so a single missing camera is visible without hovering.
+HEALTHCOUNTED = ("camera", "nic_speed")
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
 
 # The per-camera "interface" key in the deployment YAML may be a variable name from
@@ -2788,10 +2791,15 @@ class GUI(object):
                 entry = data["checks"].get(check)
                 state = entry.get("state") if isinstance(entry, dict) else None
                 message = entry.get("message") if isinstance(entry, dict) else ""
+                text = label
+                if check in HEALTHCOUNTED and isinstance(entry, dict):
+                    ok, total = entry.get("ok"), entry.get("total")
+                    if isinstance(ok, int) and isinstance(total, int) and total > 1:
+                        text = "%s %d/%d" % (label, ok, total)
                 if state == "fail":
                     states[check] = (
                         "red",
-                        label,
+                        text,
                         "%s: %s" % (label, message),
                         "fail",
                         message,
@@ -2800,7 +2808,7 @@ class GUI(object):
                 elif state == "ok":
                     states[check] = (
                         "green",
-                        label,
+                        text,
                         "%s: %s" % (label, message),
                         "ok",
                         message,

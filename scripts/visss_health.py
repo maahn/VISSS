@@ -28,7 +28,10 @@ stale, i.e. checker broken, if "timestamp" is older than 180 s):
     }
 
 Several details are combined into one check: any fail -> fail (the check's message lists all
-failing items, "; "-separated), else any ok -> ok, else na.
+failing items, "; "-separated), else any ok -> ok, else na. Each check entry also carries
+"ok" and "total": the number of ok details and of ok+fail details (na details are not counted),
+e.g. {"state": "fail", "message": "...", "ok": 1, "total": 2} for two cameras of which one
+fails. The GUI shows them as "CAMERA 1/2" when total > 1.
 
 The camera check sends a GigE Vision discovery broadcast (GVCP, UDP port 3956) out of each
 camera NIC - the same request lsgev and the vendor SDKs use, but without depending on either SDK,
@@ -336,28 +339,33 @@ def make_detail(check: str, name: str, state: str, message: str) -> Dict[str, st
     return {"check": check, "name": name, "state": state, "message": message}
 
 
-def combine_check(details: List[Dict[str, str]]) -> Dict[str, str]:
+def combine_check(details: List[Dict[str, str]]) -> Dict[str, object]:
     """Combine one check's details into its checks entry: any fail -> fail, else any ok -> ok,
-    else na. The message lists the failing items first ("; "-separated)."""
+    else na. The message lists the failing items first ("; "-separated). "ok"/"total" count
+    the ok and the ok+fail details (na details are not counted)."""
     failures = [detail for detail in details if detail["state"] == "fail"]
+    successes = [detail for detail in details if detail["state"] == "ok"]
+    counts = {"ok": len(successes), "total": len(successes) + len(failures)}
     if failures:
         return {
             "state": "fail",
             "message": "; ".join(
                 "%s: %s" % (detail["name"], detail["message"]) for detail in failures
             ),
+            **counts,
         }
-    successes = [detail for detail in details if detail["state"] == "ok"]
     if successes:
         return {
             "state": "ok",
             "message": "; ".join(
                 "%s: %s" % (detail["name"], detail["message"]) for detail in successes
             ),
+            **counts,
         }
     return {
         "state": "na",
         "message": "; ".join(detail["message"] for detail in details),
+        **counts,
     }
 
 
@@ -918,7 +926,12 @@ def build_result(now: float, details: List[Dict[str, str]]) -> Dict[str, object]
         if check_details:
             checks[check] = combine_check(check_details)
         else:
-            checks[check] = {"state": "na", "message": "not checked"}
+            checks[check] = {
+                "state": "na",
+                "message": "not checked",
+                "ok": 0,
+                "total": 0,
+            }
     return {
         "version": HEALTH_VERSION,
         "timestamp": now,

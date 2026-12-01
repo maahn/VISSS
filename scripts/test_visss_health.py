@@ -170,6 +170,7 @@ class CombineCheckTest(unittest.TestCase):
         )
         self.assertEqual(combined["state"], "ok")
         self.assertEqual(combined["message"], "a: fine; b: also fine")
+        self.assertEqual((combined["ok"], combined["total"]), (2, 2))
 
     def test_any_fail_combines_to_fail_listing_all_failures(self):
         combined = visss_health.combine_check(
@@ -181,6 +182,7 @@ class CombineCheckTest(unittest.TestCase):
         )
         self.assertEqual(combined["state"], "fail")
         self.assertEqual(combined["message"], "a: first problem; c: second problem")
+        self.assertEqual((combined["ok"], combined["total"]), (1, 3))
 
     def test_na_when_nothing_ok_or_failed(self):
         combined = visss_health.combine_check(
@@ -188,6 +190,14 @@ class CombineCheckTest(unittest.TestCase):
         )
         self.assertEqual(combined["state"], "na")
         self.assertEqual(combined["message"], "nothing to check")
+        self.assertEqual((combined["ok"], combined["total"]), (0, 0))
+
+    def test_na_details_are_not_counted(self):
+        combined = visss_health.combine_check(
+            [self.detail("a", "ok", "fine"), self.detail("b", "na", "not configured")]
+        )
+        self.assertEqual(combined["state"], "ok")
+        self.assertEqual((combined["ok"], combined["total"]), (1, 1))
 
     def test_single_fail_matches_the_contract_example(self):
         detail = visss_health.make_detail(
