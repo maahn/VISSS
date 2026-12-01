@@ -1,8 +1,15 @@
 [Unit]
-Description=VISSS health check (DHCP, NIC speed, PTP)
+Description=VISSS health check (camera, DHCP, NIC speed, PTP)
 
 [Service]
 Type=oneshot
+# No root needed: systemctl/ss/sysfs reads and the camera discovery work unprivileged, and the
+# systemd-journal group gives read access to the PTP services' journal. systemd creates
+# /run/visss owned by this user.
+User=visss
+Group=visss
+SupplementaryGroups=systemd-journal
+NoNewPrivileges=yes
 RuntimeDirectory=visss
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes

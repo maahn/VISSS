@@ -10,7 +10,7 @@
 NIC="$1"  # Change if needed
 FIVE_GBIT_MASK_HEX="0x1000000000000"
 MODE="5000baseT/Full"
-LASTRUN_DIR="/run/visss"
+LASTRUN_DIR="/run/visss-5gbit"  # not /run/visss: that one belongs to the health check (user visss)
 LASTRUN_FILE="$LASTRUN_DIR/check_5gbit_$NIC.last"
 RATELIMIT_SECONDS=600  # renegotiate at most once every 10 minutes
 

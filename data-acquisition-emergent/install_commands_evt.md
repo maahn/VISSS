@@ -192,7 +192,7 @@ fully independent of the Teledyne/Emergent choice.
 
 Enable `visss_health.timer` exactly as described in `install_commands_bullseye.md` ("System
 Services → PTP Clock and NIC Configuration", step 4): it runs `scripts/visss_health.py` every
-minute as root and writes `/run/visss/health.json`, which the Python launcher shows as the four
+minute as user `visss` (not root) and writes `/run/visss/health.json`, which the Python launcher shows as the four
 CAMERA/DHCP/NIC/PTP status fields (green = ok, red = failed, gray = not configured). The Emergent box's
 camera NICs (e.g. microVISSS's `enp129s0f0np0`, Mellanox-style naming) are a different chipset
 from the Teledyne machines' Intel ixgbe 5G setup - their supported link speeds were not verifiable

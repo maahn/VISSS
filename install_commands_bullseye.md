@@ -438,12 +438,21 @@ make sure chrony and ntp are not running
 ps -ef | grep -E 'chronyd|ntpd|timesyncd'
 ```
 
-4. Enable the health monitor (camera visible, DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the CAMERA/DHCP/NIC/PTP status fields:
+4. Enable the health monitor (camera visible, DHCP server, camera-NIC link speed, PTP) for **every** role - it writes `/run/visss/health.json` every minute, which the GUI shows as the CAMERA/DHCP/NIC/PTP status fields. It runs as user `visss` (not root); `visss` must be in the `systemd-journal` group to read the PTP journal (see `usermod` below; the service also sets it via `SupplementaryGroups=`):
 ```bash
 sudo cp -v ~/VISSS/scripts/services/visss_health.service ~/VISSS/scripts/services/visss_health.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now visss_health.timer
 cat /run/visss/health.json
+```
+To run the check by hand (no `sudo` needed; prints the result without writing the file):
+```bash
+python3 ~/VISSS/scripts/visss_health.py --print
+```
+Upgrading from the earlier root version: remove the old root-owned folder once, then start the service again:
+```bash
+sudo rm -rf /run/visss
+sudo systemctl start visss_health.service
 ```
 Note: the `cp` in step 2 does not copy the `isc-dhcp-server.service.d` drop-in directory - install it as described in the "DHCP Server" section above.
 

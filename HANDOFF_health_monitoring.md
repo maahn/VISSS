@@ -1,5 +1,11 @@
 # Handoff: health monitoring for DHCP, NIC link speed and PTP
 
+> **Done and partly changed since** (see `install_commands_bullseye.md` for the current state):
+> configuration moved to the deployment YAML (`interface`, `nicSpeed`, `ptpMaxOffsetNs`), a fourth
+> CAMERA field was added, the health service runs as user `visss` instead of root, and
+> `check_5gbit.sh` keeps its rate-limit files in `/run/visss-5gbit`. Task 5 (Emergent client stops
+> on lost camera PTP) is still open.
+
 Audience: a coding agent working **on the instrument PC** (camera, NICs and systemd services are
 available there). Read `AI.md` first. Work through the tasks **in order**, one commit per task.
 After each task, run its acceptance test and report the real output to the user.

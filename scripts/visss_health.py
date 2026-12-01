@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """VISSS health check: camera visible, DHCP server, camera-NIC link speed, PTP.
 
-Runs as a root systemd oneshot (visss_health.timer fires it every 60 s) and writes the result to
-/run/visss/health.json - the only interface to the GUI (which colours three status fields with
+Runs as a systemd oneshot as user visss (visss_health.timer fires it every 60 s; no root needed,
+the systemd-journal group gives read access to the PTP journal) and writes the result to
+/run/visss/health.json - the only interface to the GUI (which colours four status fields with
 it) and to anything else that wants to react (statusReport.sh, notifications, ...). It must not
 import anything from the launcher and must never crash: every external command runs through
 run_cmd() with a timeout, every check is wrapped in try/except, and an unexpected exception
