@@ -168,6 +168,18 @@ fi
 # 	/usr/local/bin/gevipconfig -p $MAC $IP 255.255.255.0
 # fi
 
+# Restart with escalating backoff so a camera that stays gone for hours doesn't flood the
+# log with a full startup banner every few seconds. The first 10 attempts keep the old 5s
+# fast path (most failures are transient glitches that recover within a minute or two),
+# after that retries get rarer:
+#   attempts  1-10 : every  5s
+#   attempts 11-20 : every 10s
+#   attempts 21-30 : every 30s
+#   attempts 31+   : every 60s
+# A run that lasted longer than RESTART_RESET_AFTER seconds means the camera actually came
+# back, so the next failure starts a fresh episode, backoff included, from 5s again.
+RESTART_RESET_AFTER=300
+failcount=0
 for (( ; ; ))
 do
   /bin/sleep 1
@@ -191,13 +203,29 @@ do
   fi
   
   echo "BASH $COMMAND"
+  start=$SECONDS
   if $COMMAND
     then
       echo "BASH worked"
       exit
   else
-    echo "BASH Didn't work, trying again in 5s"
-    sleep 5
+    # $COMMAND running for a while means the camera worked - this failure is a new
+    # episode, not a continuation of the previous failure streak.
+    if (( SECONDS - start >= RESTART_RESET_AFTER )); then
+      failcount=0
+    fi
+    failcount=$((failcount + 1))
+    if (( failcount <= 10 )); then
+      delay=5
+    elif (( failcount <= 20 )); then
+      delay=10
+    elif (( failcount <= 30 )); then
+      delay=30
+    else
+      delay=60
+    fi
+    echo "BASH Didn't work (attempt $failcount), trying again in ${delay}s"
+    sleep $delay
     echo "BASH Restarting VISSS"
   fi
 done

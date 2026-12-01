@@ -95,8 +95,9 @@ per-frame storage loop.
 `launch_visss_data_acquisition.py` is a Tkinter GUI (`runCpp` class per configured camera) that
 turns a YAML camera config (from the sibling `VISSS_configuration` repo) into
 `--UPPERCASE=value` args for `launch_visss_data_acquisition.sh`, which translates those into the
-binary's actual short flags and then **loops forever, restarting the binary 5s after any
-non-zero exit**. Consequences worth knowing:
+binary's actual short flags and then **loops forever, restarting the binary after any non-zero
+exit with an escalating backoff (5s for the first 10 attempts, then 10s/30s/60s tiers, reset
+whenever a run lasted ≥300s, i.e. the camera was actually back)**. Consequences worth knowing:
 - Any crash is self-healing at the process level, which is why crash *frequency*/root cause
   matters more than any single crash being fatal.
 - Every (re)start resets the C++ side's frame-ID tracking, so a "missed frames between 0 and N"

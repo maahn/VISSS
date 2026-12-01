@@ -108,6 +108,18 @@ HEALTHLABELS = (
 HEALTHCOUNTED = ("camera", "nic_speed")
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
 
+# Crash-restart backoff (see EmergentInstrument.update()): after a crash the process is
+# respawned with a delay that grows with the number of consecutive failed attempts, so a
+# camera that stays gone for hours doesn't flood the daily log with a full startup banner
+# every few seconds. The first 10 attempts keep the old 5s fast path (most failures are
+# transient glitches that recover within a minute or two), after that retries get rarer:
+# attempts  1-10 : every  5s, 11-20 : every 10s, 21-30 : every 30s, 31+ : every 60s.
+# A run that lived at least RETRY_EPISODE_RESET seconds means the cameras actually came
+# back, so the next crash starts a fresh episode, backoff included, from 5s again.
+RETRY_TIERS = ((10, 5000), (20, 10000), (30, 30000))  # (attempts up to, delay in ms)
+RETRY_DELAY_MAX = 60000
+RETRY_EPISODE_RESET = 300
+
 # The per-camera "interface" key in the deployment YAML may be a variable name from
 # VISSS_INTERFACES.env (preferred: NIC names are then defined in exactly one place, the same
 # file the PTP systemd units read) or a plain NIC name (enp4s0), which is used unchanged.
@@ -1172,6 +1184,12 @@ class EmergentInstrument:
         # user/wiper-triggered quit() isn't mistaken for a crash by update()'s retry logic.
         self._stopRequested = False
 
+        # Crash-restart backoff state, see update(): _failCount counts consecutive crashes
+        # without a long-lived run in between, _spawnMonotonic timestamps the current run so
+        # update() can tell a fresh episode (reset) from a continuing failure streak.
+        self._failCount = 0
+        self._spawnMonotonic = None
+
         self._applyConfig(cameraConfigs)
 
         # Shared Python-side log file for the whole merged process - filed under the first
@@ -1706,6 +1724,9 @@ class EmergentInstrument:
             y.start()
 
         self.witeParamFile()
+        # A genuine (user/autopilot) start is a fresh episode for the crash-restart backoff,
+        # see update() - unlike a crash respawn, which goes through _spawn() directly.
+        self._failCount = 0
         self._stopRequested = False
         self._spawn()
 
@@ -1719,6 +1740,7 @@ class EmergentInstrument:
         self.process = Popen(
             self.command, stdout=PIPE, stderr=STDOUT, start_new_session=True
         )
+        self._spawnMonotonic = time.monotonic()
         q = Queue()
         t = Thread(target=self.reader_thread, args=[q])
         t.daemon = True
@@ -1745,8 +1767,13 @@ class EmergentInstrument:
         """
         Update GUI with items from the queue. On the process exiting (line is None): if this was
         a requested stop (quit()/kill() already set self._stopRequested), just finalize idle
-        state; otherwise treat it as a crash and respawn after 5s - the Python-side equivalent of
-        the old bash wrapper's `sleep 5` retry loop, now that there's no bash layer to own it.
+        state; otherwise treat it as a crash and respawn after an escalating backoff (the
+        Python-side equivalent of the old bash wrapper's `sleep 5` retry loop, now that there's
+        no bash layer to own it): attempts 1-10 after 5s each, 11-20 after 10s, 21-30 after
+        30s, then 60s - see RETRY_TIERS. The counter resets whenever a run lasted
+        RETRY_EPISODE_RESET seconds or longer (cameras were actually back), so a long uptime
+        followed by a single crash retries fast again, and a camera that stays gone stops
+        flooding the daily log with startup banners.
 
         Parameters
         ----------
@@ -1760,8 +1787,28 @@ class EmergentInstrument:
                 if self._stopRequested:
                     self._resetIdleUI()
                 else:
-                    self.logger.info("Restarting VISSS")
-                    self._after("respawn", 5000, self._spawn)
+                    # A run that lived RETRY_EPISODE_RESET seconds or longer means the cameras
+                    # were actually back - this crash is a new episode, not a continuation of
+                    # the previous failure streak (see RETRY_TIERS/RETRY_EPISODE_RESET above).
+                    if (
+                        self._spawnMonotonic is not None
+                        and time.monotonic() - self._spawnMonotonic
+                        >= self.RETRY_EPISODE_RESET
+                    ):
+                        self._failCount = 0
+                    self._failCount += 1
+                    delay = self.RETRY_DELAY_MAX
+                    for maxAttempts, tierDelay in self.RETRY_TIERS:
+                        if self._failCount <= maxAttempts:
+                            delay = tierDelay
+                            break
+                    # Keep the literal "Restarting VISSS": display() matches it to write
+                    # "start, cpp" into the daily status file.
+                    self.logger.info(
+                        "Restarting VISSS (crash #%d, next attempt in %.0fs)"
+                        % (self._failCount, delay / 1000)
+                    )
+                    self._after("respawn", delay, self._spawn)
                 return
             else:
                 line = line.replace(b"\r", b"\n")

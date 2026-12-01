@@ -218,8 +218,10 @@ success path.
 
 Process-level resilience note: nothing in this program restarts itself — a fatal exit just ends
 the process. `data-acquisition/launch_visss_data_acquisition.sh` is what loops forever and
-restarts the binary 5s after any non-zero exit. Any reimplementation should assume the same
-external supervisor exists (or explicitly decide to build restart logic in).
+restarts the binary after any non-zero exit, with an escalating backoff (5s for the first 10
+attempts, then 10s after 10 more, 30s after another 10, 60s after that; the counter resets
+whenever a run lasted ≥300s, i.e. the camera was actually back). Any reimplementation should
+assume the same external supervisor exists (or explicitly decide to build restart logic in).
 
 ### 3.9 Startup warm-up skip **[LOGIC]**
 
