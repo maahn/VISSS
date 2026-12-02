@@ -19,8 +19,23 @@ statusInterval : int
     Seconds between status lines showing the latest measurement.
 noDataTimeout : int
     Seconds without data before an error is printed and logged.
+
+Usage
+-----
+sonic_serial_datalogger.py [--port PORT] [--tempdir DIR] [--errorfile FILE] [--gui]
+
+Without --port, /dev/ttyUSB0 is used if it exists, else /dev/ttyS0. The VISSS GUI
+starts this script itself when the deployment YAML has a "sonic" block. Lines the
+GUI parses (all start with a UTC time stamp):
+
+    <time> FILE: <path>          a new data file was opened
+    <time> DATA: <line>          latest good measurement (--gui only, max. 1 per s)
+    <time> STATUS: ...           status every statusInterval s
+    <time>NO DATA for <n>s!      error, no data
+    <time>BAD DATA (...)         error, short line or wrong checksum
 """
 
+import argparse
 import datetime
 import glob
 import gzip
@@ -33,7 +48,6 @@ from subprocess import PIPE, STDOUT, Popen
 
 ###settings
 
-fpath = "/data/temp/sonic/"
 fsuffix = "txt"
 
 # print one status line with the latest measurement every N seconds
@@ -43,13 +57,40 @@ statusInterval = 30
 noDataTimeout = 30
 
 
-if len(glob.glob("/dev/ttyUSB0")) == 1:
+parser = argparse.ArgumentParser(description="Serial data logger for Sonic sensors")
+parser.add_argument("--port", default=None, help="serial port, default: autodetect")
+parser.add_argument(
+    "--tempdir",
+    default="/data/temp/sonic/",
+    help="directory for the hourly raw data files",
+)
+parser.add_argument(
+    "--errorfile", default="/data/sonic_errors.txt", help="error log file"
+)
+parser.add_argument(
+    "--gui",
+    action="store_true",
+    help="print the latest good measurement once per second (DATA: lines)",
+)
+args = parser.parse_args()
+
+fpath = args.tempdir
+errorFname = args.errorfile
+
+if args.port is not None:
+    com_port = args.port
+elif len(glob.glob("/dev/ttyUSB0")) == 1:
     com_port = "/dev/ttyUSB0"
 else:
     com_port = "/dev/ttyS0"
 
+# print a DATA line at most this often in --gui mode
+dataInterval = 1.0
 
-errorFname = "/data/sonic_errors.txt"
+
+def stampNow():
+    """UTC time stamp for the FILE/DATA/STATUS lines."""
+    return datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def checksum(st):
@@ -92,7 +133,11 @@ def sniffer_reader(pipe, lineQueue):
 # time.sleep(10)
 
 # we need this wrapper here, otherwise cpu goes 100%
-command = ["python3", "/home/visss/VISSS/sonic/comPortSniffer.py", com_port]
+command = [
+    "python3",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "comPortSniffer.py"),
+    com_port,
+]
 p = Popen(command, stdin=PIPE, stdout=PIPE, stderr=STDOUT, encoding="utf-8")
 # p = Popen(['cat',com_port],stdin=PIPE, stdout=PIPE, stderr=PIPE)
 
@@ -120,8 +165,8 @@ fname = fpath + "/" + yearMonth + Day + "_" + hour + "." + fsuffix
 outFile = open(fname, "at+", buffering=1)
 
 
-print("Sonic serial data logger")
-print(today, fname)
+print("Sonic serial data logger, port %s" % com_port)
+print("%s FILE: %s" % (stampNow(), fname))
 print(
     "status display every %ds, error if no data for more than %ds"
     % (statusInterval, noDataTimeout)
@@ -155,6 +200,7 @@ linesSinceStatus = 0
 badSinceStatus = 0
 noDataErrorShown = False
 firstDataShown = False
+lastDataPrintTime = 0.0
 
 ##read data
 try:
@@ -210,10 +256,9 @@ try:
                 timeNow - lastDataTime > noDataTimeout
                 and timeNow - lastNoDataErrorTime > noDataTimeout
             ):
-                string = (
-                    datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
-                    + "NO DATA for %ds!" % int(timeNow - lastDataTime)
-                )
+                string = datetime.datetime.utcnow().strftime(
+                    "%Y%m%d%H%M%S%f"
+                ) + "NO DATA for %ds!" % int(timeNow - lastDataTime)
                 print(string)
                 errorFile.write(string + "\n")
                 lastNoDataErrorTime = timeNow
@@ -221,10 +266,9 @@ try:
             continue
 
         if noDataErrorShown:
-            string = (
-                datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
-                + "data is back after %ds" % int(timeNow - lastDataTime)
-            )
+            string = datetime.datetime.utcnow().strftime(
+                "%Y%m%d%H%M%S%f"
+            ) + "data is back after %ds" % int(timeNow - lastDataTime)
             print(string)
             errorFile.write(string + "\n")
             noDataErrorShown = False
@@ -273,6 +317,10 @@ try:
                 )
             )
 
+        if args.gui and timeNow - lastDataPrintTime >= dataInterval:
+            print("%s DATA: %s" % (stampNow(), line.strip()))
+            lastDataPrintTime = timeNow
+
         item = "%s;%s" % (datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f"), line)
 
         # if new day, first make new file!
@@ -291,7 +339,7 @@ try:
             fname = fpath + "/" + yearMonth + Day + "_" + hour + "." + fsuffix
 
             outFile = open(fname, "at+", buffering=1)
-            print(today, fname)
+            print("%s FILE: %s" % (stampNow(), fname))
 
         # write data
         outFile.write(item)

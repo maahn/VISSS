@@ -110,8 +110,11 @@ whenever a run lasted ≥300s, i.e. the camera was actually back)**. Consequence
 
 ### Other components (independent of the camera pipeline)
 
-- `sonic/` — serial datalogger + gzip cron job for a separate "Sonic" sensor; unrelated to the
-  camera/GenICam code path.
+- `sonic/` — serial datalogger + gzip script for a separate "Sonic" sensor; unrelated to the
+  camera/GenICam code path. With a `sonic:` block in the deployment YAML the GUI's `SonicLogger`
+  runs the logger as a subprocess (parses its `FILE:`/`DATA:`/`BAD DATA`/`NO DATA` lines, keep
+  that output format), shows the bottom SONIC panel and gzips finished hourly files every hour
+  via `sonic_gzip_files.compress_files()`. At most one sonic per instrument.
 - `sync/rsync.py` — simple recent-days rsync-style archival script.
 - `scripts/services/*` — systemd units for PTP, NIC tuning, and periodic link-speed checks.
 - `install_commands_*.{txt,md}` — per-OS-version deployment runbooks (Ubuntu 18.04/20.04, Debian
