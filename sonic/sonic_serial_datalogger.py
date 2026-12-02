@@ -15,12 +15,18 @@ com_port : str
     Serial port device path.
 errorFname : str
     Path to error log file.
+statusInterval : int
+    Seconds between status lines showing the latest measurement.
+noDataTimeout : int
+    Seconds without data before an error is printed and logged.
 """
 
 import datetime
 import glob
 import gzip
 import os
+import queue
+import threading
 import time
 from functools import reduce
 from subprocess import PIPE, STDOUT, Popen
@@ -29,6 +35,12 @@ from subprocess import PIPE, STDOUT, Popen
 
 fpath = "/data/temp/sonic/"
 fsuffix = "txt"
+
+# print one status line with the latest measurement every N seconds
+statusInterval = 30
+
+# print and log an error if no data has arrived for this many seconds
+noDataTimeout = 30
 
 
 if len(glob.glob("/dev/ttyUSB0")) == 1:
@@ -58,6 +70,22 @@ def checksum(st):
     # (that is what line[-3:-1] compares against below), so hex()'s single
     # digit for values < 0x10 made one in sixteen good lines look corrupt.
     return "%02X" % reduce(lambda x, y: x ^ y, map(ord, st))
+
+
+def sniffer_reader(pipe, lineQueue):
+    """
+    Read lines from the sniffer process into a queue.
+
+    This runs in a thread because p.stdout.readline() blocks forever when the
+    sensor stops sending. With the thread the main loop can time out and
+    report the missing data.
+    """
+    while True:
+        line = pipe.readline()
+        lineQueue.put(line)
+        if line == "":
+            # sniffer stdout is closed (process ended)
+            return
 
 
 # make sure the clock is already set!
@@ -94,32 +122,113 @@ outFile = open(fname, "at+", buffering=1)
 
 print("Sonic serial data logger")
 print(today, fname)
+print(
+    "status display every %ds, error if no data for more than %ds"
+    % (statusInterval, noDataTimeout)
+)
 
 # just in case we open a file which was already created but recording was interupted:
 outFile.write(" \n")
 
 errorFile = open(errorFname, "a", 1)
 
+# the sniffer's stdout is read in a separate thread (see sniffer_reader)
+# and collected here, so the main loop can time out and notice when no
+# data arrives
+lineQueue = queue.Queue()
+readerThread = threading.Thread(target=sniffer_reader, args=(p.stdout, lineQueue))
+readerThread.daemon = True
+readerThread.start()
+
 line = ""
+lastLine = ""
+lastDataTime = time.time()
+lastStatusTime = time.time()
+lastNoDataErrorTime = 0.0
+linesSinceStatus = 0
+badSinceStatus = 0
+noDataErrorShown = False
 
 ##read data
 try:
     while True:
         # item = item[1:-5] + "\r\n"
         # item = "%s\r\n" % (p.stdout.readline()[1:-5],)
-        line = p.stdout.readline()
+
+        # wait for the next line, but only up to 1 s, so we keep coming
+        # back here to show the status and to notice missing data
+        try:
+            line = lineQueue.get(timeout=1.0)
+        except queue.Empty:
+            line = None
+
+        timeNow = time.time()
+
+        # one status line with the latest measurement every statusInterval s
+        if timeNow - lastStatusTime >= statusInterval:
+            elapsed = timeNow - lastStatusTime
+            stamp = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            if lastLine:
+                display = lastLine.strip()
+                if len(display) > 100:
+                    display = display[:100] + " ..."
+                print(
+                    "%s STATUS: %d good, %d bad lines in the last %ds (%.1f Hz): %s"
+                    % (
+                        stamp,
+                        linesSinceStatus,
+                        badSinceStatus,
+                        int(elapsed),
+                        linesSinceStatus / elapsed,
+                        display,
+                    )
+                )
+            else:
+                print("%s STATUS: no data received yet" % stamp)
+            lastStatusTime = timeNow
+            linesSinceStatus = 0
+            badSinceStatus = 0
+
+        if line == "":
+            # the sniffer closed its stdout (it probably stopped)
+            if p.poll() is not None:
+                raise SystemError("%s stopped" % " ".join(command))
+            time.sleep(1)
+            continue
+
+        if line is None:
+            # nothing arrived in the last second: show an error, but only
+            # every noDataTimeout seconds so the log does not get flooded
+            if (
+                timeNow - lastDataTime > noDataTimeout
+                and timeNow - lastNoDataErrorTime > noDataTimeout
+            ):
+                string = (
+                    datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+                    + "NO DATA for %ds!" % int(timeNow - lastDataTime)
+                )
+                print(string)
+                errorFile.write(string + "\n")
+                lastNoDataErrorTime = timeNow
+                noDataErrorShown = True
+            continue
+
+        if noDataErrorShown:
+            string = (
+                datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+                + "data is back after %ds" % int(timeNow - lastDataTime)
+            )
+            print(string)
+            errorFile.write(string + "\n")
+            noDataErrorShown = False
+        lastDataTime = timeNow
 
         line = line.replace("\x02", "").replace("\x03", "")
-
-        if p.poll() is not None:
-            # print(p.stderr.readline())
-            print(line)
-            raise SystemError("%s stopped" % " ".join(command))
-        # print(line)
 
         # no short lines
         if len(line) < 5:
             if len(line) > 0:
+                badSinceStatus += 1
                 string = (
                     datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
                     + "BAD DATA (Line too short):"
@@ -131,6 +240,7 @@ try:
 
         # check checksum
         if str(checksum(line[:-3])) != str(line[-3:-1]):
+            badSinceStatus += 1
             string = (
                 datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
                 + "BAD DATA (wrong checksum):"
@@ -139,6 +249,9 @@ try:
             print(string)
             errorFile.write(string + "\n")
             continue
+
+        linesSinceStatus += 1
+        lastLine = line
 
         item = "%s;%s" % (datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f"), line)
 
