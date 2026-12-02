@@ -103,9 +103,11 @@ HEALTHLABELS = (
     ("nic_speed", "NIC SPEED"),
     ("ptp", "PTP"),
 )
-# Per-camera checks: with more than one camera, the field shows "<LABEL> <ok>/<total>" from
-# health.json's "ok"/"total" counts, so a single missing camera is visible without hovering.
-HEALTHCOUNTED = ("camera", "nic_speed")
+# Checks with per-item details: with more than one item, the field shows "<LABEL> <ok>/<total>"
+# from health.json's "ok"/"total" counts, so a single failing item is visible without hovering.
+# camera/nic_speed are per camera; ptp is per camera NIC as well - each camera NIC runs its own
+# ptp4l master plus its own phc2sys sync unit, so 2 cameras mean 4 PTP units.
+HEALTHCOUNTED = ("camera", "nic_speed", "ptp")
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
 
 # Crash-restart backoff (see EmergentInstrument.update()): after a crash the process is
