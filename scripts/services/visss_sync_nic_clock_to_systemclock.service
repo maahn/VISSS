@@ -5,7 +5,12 @@ Requires=visss_ptp_slave@FOLLOWER_NIC_INTERNET
 
 [Service]
 EnvironmentFile=/home/visss/VISSS_INTERFACES.env
-ExecStart=/usr/sbin/phc2sys -s $FOLLOWER_NIC_INTERNET -c CLOCK_REALTIME -O 0 -S 0.001 -m -w
+# -z: per-instance UDS socket (see visss_ptp_master@.service) - here the -w gate waits for the
+#     ptp4l slave on the SOURCE NIC (visss_ptp_slave@FOLLOWER_NIC_INTERNET). Write that role
+#     name literally: the socket is named after the ptp4l unit's instance, while
+#     $FOLLOWER_NIC_INTERNET would expand to the NIC name (e.g. enp6s0) - a socket that never
+#     exists, so phc2sys waits forever (caught on visss02).
+ExecStart=/usr/sbin/phc2sys -s $FOLLOWER_NIC_INTERNET -c CLOCK_REALTIME -O 0 -S 0.001 -m -w -z /var/run/ptp4l_FOLLOWER_NIC_INTERNET
 Restart=always
 RestartSec=5
 

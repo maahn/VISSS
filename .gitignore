@@ -1,11 +1,15 @@
 # Prerequisites
 *.d
 
+# ...but not systemd drop-in directories, which conventionally end in .d
+!scripts/services/*.d/
+
 # Compiled Object files
 *.slo
 *.lo
 *.o
 *.obj
+*.pyc
 
 # Precompiled Headers
 *.gch
@@ -34,6 +38,9 @@ bin
 data-acquisition/visss-data-acquisition
 data-acquisition/visss-data-acquisition-dryrun
 
+# CMake build directories (data-acquisition-emergent/*)
+build/
+
 # videos
 *gevbuf
 *.raw
@@ -52,3 +59,4 @@ data-acquisition/visss-data-acquisition-dryrun
 tmp.json
 data-acquisition/xml/
 .aider*
+.claude*

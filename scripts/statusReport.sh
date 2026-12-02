@@ -27,6 +27,9 @@ echo "**************************************************************************
 echo chronyc sources
 chronyc sources
 
+echo "********************************************************************************"
+echo cat /run/visss/health.json
+cat /run/visss/health.json
 
 echo "</pre></html>"
 
