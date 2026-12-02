@@ -127,6 +127,12 @@ print(
     % (statusInterval, noDataTimeout)
 )
 
+# show a status line right away instead of waiting for the first interval
+print(
+    "%s STATUS: waiting for data..."
+    % datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+)
+
 # just in case we open a file which was already created but recording was interupted:
 outFile.write(" \n")
 
@@ -148,6 +154,7 @@ lastNoDataErrorTime = 0.0
 linesSinceStatus = 0
 badSinceStatus = 0
 noDataErrorShown = False
+firstDataShown = False
 
 ##read data
 try:
@@ -252,6 +259,19 @@ try:
 
         linesSinceStatus += 1
         lastLine = line
+
+        # show the first measurement immediately instead of waiting for the
+        # first status interval, and count the status interval from there
+        if not firstDataShown:
+            firstDataShown = True
+            lastStatusTime = timeNow
+            print(
+                "%s STATUS: first data: %s"
+                % (
+                    datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                    line.strip(),
+                )
+            )
 
         item = "%s;%s" % (datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f"), line)
 
