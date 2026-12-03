@@ -149,6 +149,7 @@ SONICGZIPMINAGE = 300  # s - never gzip a file modified more recently than this
 SONICUPDATEINTERVAL = (
     5  # s between panel updates; the logger sends a DATA line every 5 s
 )
+SONICLOGINTERVAL = 600  # s between the logger's STATUS lines in the GUI log
 SONICHTMLINTERVAL = 30  # s between sonic.html updates (and on every state change)
 
 
@@ -2261,6 +2262,8 @@ class SonicLogger:
             "--errorfile",
             str(self.config["errorfile"]),
             "--gui",
+            "--statusinterval",
+            str(SONICLOGINTERVAL),
         ]
         self.logger.info("starting sonic logger: %s" % " ".join(command))
         self._spawnMonotonic = time.monotonic()
