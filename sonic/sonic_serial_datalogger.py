@@ -23,6 +23,7 @@ noDataTimeout : int
 Usage
 -----
 sonic_serial_datalogger.py [--port PORT] [--tempdir DIR] [--errorfile FILE] [--gui]
+                           [--statusinterval S]
 
 Without --port, /dev/ttyUSB0 is used if it exists, else /dev/ttyS0. The VISSS GUI
 starts this script itself when the deployment YAML has a "sonic" block. Lines the
@@ -72,7 +73,14 @@ parser.add_argument(
     action="store_true",
     help="print the latest good measurement every 5 s (DATA: lines)",
 )
+parser.add_argument(
+    "--statusinterval",
+    type=int,
+    default=statusInterval,
+    help="seconds between STATUS lines (default %d)" % statusInterval,
+)
 args = parser.parse_args()
+statusInterval = args.statusinterval
 
 fpath = args.tempdir
 errorFname = args.errorfile
