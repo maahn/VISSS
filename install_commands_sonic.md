@@ -55,7 +55,7 @@
    ```
    There is only one sonic per instrument, however many cameras there are.
 
-3. **Remove the old autostart and cron job** if they exist, otherwise two loggers read the same
+3. **Remove the old autostart link and cron job** if they exist, otherwise two loggers read the same
    serial port:
    ```bash
    rm -f /home/visss/.config/autostart/sonic_logger.desktop
@@ -69,16 +69,9 @@ Both scripts still work on their own:
 python3 /home/visss/VISSS/sonic/sonic_serial_datalogger.py --port /dev/ttyUSB0
 python3 /home/visss/VISSS/sonic/sonic_gzip_files.py /data/sail/sonic
 ```
-For unattended standalone use, the old setup is:
-
-1. **Enable autostart**:
-   ```bash
-   ln -s /home/visss/VISSS/scripts/sonic_logger.desktop /home/visss/.config/autostart/
-   ```
-
-2. **Setup cronjob for gzip compression**:
-   ```bash
-   crontab -e
-   # Add this line:
-   2 1 * * * python3 /home/visss/VISSS/sonic/sonic_gzip_files.py /data/sail/sonic
-   ```
+To compress without the GUI, use a cron job:
+```bash
+crontab -e
+# Add this line:
+2 1 * * * python3 /home/visss/VISSS/sonic/sonic_gzip_files.py /data/sail/sonic
+```
