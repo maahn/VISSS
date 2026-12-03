@@ -684,7 +684,9 @@ def check_camera(
     cameras: List[dict], env_path: str = DEFAULT_ENV_FILE
 ) -> List[Dict[str, str]]:
     """Camera details for every camera entry with an `interface` key: one discovery per NIC,
-    then evaluate_cameras() per NIC."""
+    then evaluate_cameras() per NIC. A camera whose serialnumber answers on a different camera
+    NIC than the one configured for it is downgraded from fail to warn (see
+    _downgrade_misplaced_cameras())."""
     env, _ = _load_env(env_path)
     by_nic: Dict[str, List[dict]] = {}
     labels: Dict[str, str] = {}
@@ -693,6 +695,7 @@ def check_camera(
         nic = resolve_interface(value, env_path)
         by_nic.setdefault(nic, []).append(camera)
         labels[nic] = value if value in env else ""
+    devices_by_nic: Dict[str, List[dict]] = {}
     details = []
     for nic, nic_cameras in by_nic.items():
         suffix = " (%s)" % nic
@@ -713,6 +716,7 @@ def check_camera(
         )
         networks = parse_ip_addr(stdout) if returncode == 0 else []
         devices, error = discover_cameras(nic)
+        devices_by_nic[nic] = devices
         if error is not None and not devices:
             for camera in nic_cameras:
                 details.append(
@@ -725,6 +729,45 @@ def check_camera(
                 )
             continue
         details.extend(evaluate_cameras(nic_cameras, nic, suffix, devices, networks))
+    return _downgrade_misplaced_cameras(details, by_nic, devices_by_nic)
+
+
+def _downgrade_misplaced_cameras(
+    details: List[Dict[str, str]],
+    cameras_by_nic: Dict[str, List[dict]],
+    devices_by_nic: Dict[str, List[dict]],
+) -> List[Dict[str, str]]:
+    """Downgrade a camera's fail to warn when its serialnumber answers on a different camera
+    NIC than the one configured for it: the acquisition opens cameras by serial on any camera
+    NIC, so swapped cables keep recording - the red 'camera lost' would be a false alarm. The
+    warn points at the fix (put the cable back or update the YAML). Cameras without a
+    serialnumber cannot be told apart and keep their fail."""
+    for nic, nic_cameras in cameras_by_nic.items():
+        for camera in nic_cameras:
+            expected = str(camera.get("serialnumber") or "").strip()
+            if not expected:
+                continue
+            elsewhere = sorted(
+                other
+                for other, devices in devices_by_nic.items()
+                if other != nic
+                and any(_same_serial(expected, device["serial"]) for device in devices)
+            )
+            if not elsewhere:
+                continue
+            name = "%s (%s)" % (
+                str(camera.get("name") or camera.get("interface")),
+                nic,
+            )
+            message = (
+                "found on %s, expected on %s - swap the cable back or update this camera's"
+                " interface in the deployment YAML (recording is not affected)"
+                % (", ".join(elsewhere), nic)
+            )
+            for index, detail in enumerate(details):
+                if detail["name"] == name and detail["state"] == "fail":
+                    details[index] = make_detail("camera", name, "warn", message)
+                    break
     return details
 
 
