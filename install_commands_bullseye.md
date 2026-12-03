@@ -367,7 +367,10 @@ Camera check: for every camera entry with `interface`, the health check sends a 
 discovery broadcast (the same request `lsgev` uses, but without needing a vendor SDK) out of that
 NIC. Red if no camera answers, if the camera's `serialnumber` is not among the answers (the
 message lists the serials it saw), or if the camera answers with an IP outside the NIC's subnet
-(typically a link-local 169.254.x.x address after a DHCP failure). Gray if no camera has
+(typically a link-local 169.254.x.x address after a DHCP failure). Yellow (warn) instead of red
+when the camera answers on a *different* camera NIC than configured (cables swapped): the
+acquisition opens cameras by serial on any camera NIC, so recording keeps working - put the
+cable back or update the camera's `interface` in the deployment YAML. Gray if no camera has
 `interface`.
 Write the env **variable name** in `interface`, so NIC names are defined only in
 `VISSS_INTERFACES.env` (a plain NIC name like `enp4s0` also works — the health check and the

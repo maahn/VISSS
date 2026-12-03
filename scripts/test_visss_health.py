@@ -673,6 +673,71 @@ class CheckCameraTest(unittest.TestCase):
         fake_discover.assert_called_once_with("enp4s0")
         self.assertEqual([d["state"] for d in details], ["ok", "fail"])
 
+    def test_swapped_cables_warn_instead_of_fail(self):
+        leader = visss_health.parse_discovery_ack(make_discovery_ack())
+        follower = visss_health.parse_discovery_ack(
+            make_discovery_ack(serial="S7654321", ip="192.168.200.10")
+        )
+        cameras = [
+            {"name": "leader", "interface": "enp4s0", "serialnumber": "S1234567"},
+            {"name": "follower", "interface": "enp4s1", "serialnumber": "S7654321"},
+        ]
+        discoveries = {
+            # Cables swapped: each camera answers on the other's NIC.
+            "enp4s0": [follower],
+            "enp4s1": [leader],
+        }
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value="up"
+        ), mock.patch.object(
+            visss_health, "resolve_interface", side_effect=lambda v, e: v
+        ), mock.patch.object(
+            visss_health,
+            "run_cmd",
+            side_effect=lambda cmd: (
+                (0, "inet 192.168.100.1/24", "")
+                if cmd[-1] == "enp4s0"
+                else (0, "inet 192.168.200.1/24", "")
+            ),
+        ), mock.patch.object(
+            visss_health,
+            "discover_cameras",
+            side_effect=lambda nic: (discoveries[nic], None),
+        ):
+            details = visss_health.check_camera(cameras, "/nonexistent.env")
+        self.assertEqual([d["state"] for d in details], ["warn", "warn"])
+        self.assertIn("found on enp4s1", details[0]["message"])
+        self.assertIn("found on enp4s0", details[1]["message"])
+        self.assertIn("recording is not affected", details[0]["message"])
+
+    def test_camera_seen_nowhere_still_fails(self):
+        leader = visss_health.parse_discovery_ack(make_discovery_ack())
+        cameras = [
+            {"name": "leader", "interface": "enp4s0", "serialnumber": "S1234567"},
+            {"name": "follower", "interface": "enp4s1", "serialnumber": "S7654321"},
+        ]
+        discoveries = {"enp4s0": [leader], "enp4s1": []}
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value="up"
+        ), mock.patch.object(
+            visss_health, "resolve_interface", side_effect=lambda v, e: v
+        ), mock.patch.object(
+            visss_health,
+            "run_cmd",
+            side_effect=lambda cmd: (
+                (0, "inet 192.168.100.1/24", "")
+                if cmd[-1] == "enp4s0"
+                else (0, "inet 192.168.200.1/24", "")
+            ),
+        ), mock.patch.object(
+            visss_health,
+            "discover_cameras",
+            side_effect=lambda nic: (discoveries[nic], None),
+        ):
+            details = visss_health.check_camera(cameras, "/nonexistent.env")
+        self.assertEqual([d["state"] for d in details], ["ok", "fail"])
+        self.assertIn("no camera answered", details[1]["message"])
+
 
 class LoadCameraEntriesTest(unittest.TestCase):
     def setUp(self):
