@@ -146,6 +146,9 @@ SONICTIMEOUT = (
 SONICGZIPINTERVAL = 3600  # s between compression runs
 SONICGZIPFIRST = 60  # s after start until the first compression run
 SONICGZIPMINAGE = 300  # s - never gzip a file modified more recently than this
+SONICUPDATEINTERVAL = (
+    5  # s between panel updates; the logger sends a DATA line every 5 s
+)
 SONICHTMLINTERVAL = 30  # s between sonic.html updates (and on every state change)
 
 
@@ -2098,6 +2101,38 @@ class EmergentInstrument:
         self.CleanButton.state(["!disabled"])
 
 
+def parseSonicLine(data):
+    """
+    Turn one sonic line "u;v;w;Tv;STAT;CHECK" into display text.
+
+    STAT is a hex byte: bit 0 or bit 5 = sensor error, bit 6 = heating criterion
+    exceeded, bit 7 = heating on.
+
+    Returns
+    -------
+    (str, bool)
+        Display text (the raw line if it cannot be parsed) and the sensor error flag.
+    """
+    fields = data.strip().split(";")
+    try:
+        u, v, w, tv = (float(f) for f in fields[:4])
+        stat = int(fields[4], 16)
+    except (ValueError, IndexError):
+        return data.strip()[:120], False
+    sensorError = bool(stat & 0x21)
+    flags = []
+    if sensorError:
+        flags.append("SENSOR ERROR")
+    if stat & 0x80:
+        flags.append("heating on")
+    if stat & 0x40:
+        flags.append("heating criterion")
+    text = "u %+.2f  v %+.2f  w %+.2f m/s   Tv %+.2f °C" % (u, v, w, tv)
+    if flags:
+        text += "   " + ", ".join(flags)
+    return text, sensorError
+
+
 class SonicLogger:
     """
     Runs sonic/sonic_serial_datalogger.py as a subprocess and shows its state in a panel at
@@ -2134,6 +2169,7 @@ class SonicLogger:
         self.lastGood = None  # time.monotonic() of the last DATA line
         self.lastBad = None  # time.monotonic() of the last BAD DATA line
         self.lastBadMessage = ""
+        self.sensorError = False  # error bit in STAT of the last measurement
         self.fileName = None
         self.state = None
         self._lastHtml = 0.0
@@ -2170,7 +2206,7 @@ class SonicLogger:
                 self._after("gzip", SONICGZIPFIRST * 1000, self._startGzip)
 
         self._spawn()
-        self._after("check", 1000, self._check)
+        self._after("check", SONICUPDATEINTERVAL * 1000, self._check)
 
     def _after(self, chain, delay, func, *args):
         """Tkinter after() that remembers its pending id per chain - see runCpp._after()."""
@@ -2292,9 +2328,8 @@ class SonicLogger:
         if " DATA: " in text:
             stamp, data = text.split(" DATA: ", 1)
             self.lastGood = now
-            if len(data) > 120:
-                data = data[:120] + " ..."
-            self.dataVar.set("last measurement %s UTC: %s" % (stamp, data))
+            display, self.sensorError = parseSonicLine(data)
+            self.dataVar.set("%s UTC: %s" % (stamp, display))
         elif " FILE: " in text:
             self.fileName = text.split(" FILE: ", 1)[1].strip()
             self.fileVar.set("file: %s" % os.path.basename(self.fileName))
@@ -2309,7 +2344,7 @@ class SonicLogger:
             self.logger.info(text)
 
     def _check(self):
-        """Colour the SONIC field once per second, log changes, mirror to sonic.html."""
+        """Colour the SONIC field every SONICUPDATEINTERVAL s, log changes, write sonic.html."""
         if not self._alive:
             return
         try:
@@ -2338,6 +2373,8 @@ class SonicLogger:
                     "bad data %ds ago: %s"
                     % (now - self.lastBad, self.lastBadMessage[:120]),
                 )
+            elif self.sensorError:
+                color, state, reason = "red", "fail", "sensor reports an error (STAT)"
             else:
                 color, state, reason = "green", "ok", "receiving data"
             self.stateWidget.config(background=color)
@@ -2357,7 +2394,7 @@ class SonicLogger:
             return
         except Exception:
             self.logger.error("sonic check failed", exc_info=True)
-        self._after("check", 1000, self._check)
+        self._after("check", SONICUPDATEINTERVAL * 1000, self._check)
 
     def _writeHtml(self, color, reason):
         """Write {outdir}/sonic.html, next to status.html/health.html."""

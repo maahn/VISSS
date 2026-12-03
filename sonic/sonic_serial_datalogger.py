@@ -29,7 +29,7 @@ starts this script itself when the deployment YAML has a "sonic" block. Lines th
 GUI parses (all start with a UTC time stamp):
 
     <time> FILE: <path>          a new data file was opened
-    <time> DATA: <line>          latest good measurement (--gui only, max. 1 per s)
+    <time> DATA: <line>          latest good measurement (--gui only, every 5 s)
     <time> STATUS: ...           status every statusInterval s
     <time>NO DATA for <n>s!      error, no data
     <time>BAD DATA (...)         error, short line or wrong checksum
@@ -70,7 +70,7 @@ parser.add_argument(
 parser.add_argument(
     "--gui",
     action="store_true",
-    help="print the latest good measurement once per second (DATA: lines)",
+    help="print the latest good measurement every 5 s (DATA: lines)",
 )
 args = parser.parse_args()
 
@@ -85,7 +85,7 @@ else:
     com_port = "/dev/ttyS0"
 
 # print a DATA line at most this often in --gui mode
-dataInterval = 1.0
+dataInterval = 5.0
 
 
 def stampNow():
