@@ -45,7 +45,7 @@
 2. **Configure the sonic in the deployment YAML** (VISSS_configuration). The VISSS GUI then
    runs the logger itself, shows a SONIC status panel at the bottom (green = data, red = no
    data, bad data or logger stopped; tooltip shows the reason) and writes `{outdir}/sonic.html`.
-   With `outdir`, the GUI also gzips the finished hourly files every hour (replaces the cron job):
+   With `outdir`, the GUI also gzips the finished hourly files every hour:
    ```yaml
    sonic:
      port: /dev/ttyUSB0           # required, the panel only appears with this block
@@ -54,11 +54,6 @@
      outdir: /data/sail/sonic     # optional, gzip target; omit to not compress
    ```
    There is only one sonic per instrument, however many cameras there are.
-
-3. **Remove the old gzip cron job** if it exists, the GUI compresses the files now:
-   ```bash
-   crontab -e   # delete the sonic_gzip_files.py line
-   ```
 
 ## Standalone use (without the GUI)
 
