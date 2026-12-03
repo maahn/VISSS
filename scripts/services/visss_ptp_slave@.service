@@ -6,7 +6,12 @@ After=network.target
 EnvironmentFile=/home/visss/VISSS_INTERFACES.env
 # --uds_address: one control socket per instance (see visss_ptp_master@.service); the
 # visss_sync_nic_clock_to* units point phc2sys -z at this socket.
-ExecStart=/usr/sbin/ptp4l -i $%i -m -s --uds_address /var/run/ptp4l_%i
+# --tx_timestamp_timeout 100: the igc NIC (FOLLOWER_NIC_INTERNET) occasionally delivers
+# hardware TX timestamps later than the 1 ms default from /etc/linuxptp/ptp4l.conf, which
+# made ptp4l flap SLAVE -> FAULTY ("timed out while polling for tx timestamp") and broke
+# the phc2sys chain, aborting camera acquisition (162 FAULTYs on 2026-12-02). The master
+# unit runs with 50 ms; 100 ms here absorbs the worst transient delays (messages ~1 Hz).
+ExecStart=/usr/sbin/ptp4l -i $%i -m -s --tx_timestamp_timeout 100 --uds_address /var/run/ptp4l_%i
 Restart=always
 RestartSec=5
 
