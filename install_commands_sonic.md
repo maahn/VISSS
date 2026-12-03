@@ -55,10 +55,8 @@
    ```
    There is only one sonic per instrument, however many cameras there are.
 
-3. **Remove the old autostart link and cron job** if they exist, otherwise two loggers read the same
-   serial port:
+3. **Remove the old gzip cron job** if it exists, the GUI compresses the files now:
    ```bash
-   rm -f /home/visss/.config/autostart/sonic_logger.desktop
    crontab -e   # delete the sonic_gzip_files.py line
    ```
 
