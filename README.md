@@ -8,6 +8,7 @@ This repository contains the VISSS data acquisition software. Please see also
 
 ### 0.4
 * Use PTP time for camera time sync
+* Log ERROR if camera time and host time differ by more than 100 ms (PTP mode)
 * For deployments in 25/26 and after
 
 ### 0.3.2

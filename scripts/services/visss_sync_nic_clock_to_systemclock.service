@@ -10,7 +10,10 @@ EnvironmentFile=/home/visss/VISSS_INTERFACES.env
 #     name literally: the socket is named after the ptp4l unit's instance, while
 #     $FOLLOWER_NIC_INTERNET would expand to the NIC name (e.g. enp6s0) - a socket that never
 #     exists, so phc2sys waits forever (caught on visss02).
-ExecStart=/usr/sbin/phc2sys -s $FOLLOWER_NIC_INTERNET -c CLOCK_REALTIME -O 0 -S 0.001 -m -w -z /var/run/ptp4l_FOLLOWER_NIC_INTERNET
+# -q: no syslog copy - with -m every line otherwise reached the journal twice (stdout + syslog).
+# -u 60: instead of one offset line per second, log rms/max of the offset every 60 updates
+#     (60 s); visss_health.py checks that max, so short excursions are not missed.
+ExecStart=/usr/sbin/phc2sys -q -u 60 -s $FOLLOWER_NIC_INTERNET -c CLOCK_REALTIME -O 0 -S 0.001 -m -w -z /var/run/ptp4l_FOLLOWER_NIC_INTERNET
 Restart=always
 RestartSec=5
 

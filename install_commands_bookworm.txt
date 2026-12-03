@@ -200,7 +200,11 @@ sudo systemctl enable --now visss_ptp_master@FOLLOWER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@FOLLOWER_NIC_VISSS
 
-sudo apt install chrony #make sure sytem time is alway right
+sudo apt install chrony #make sure system time is always right
+# limit chrony's slew rate so both cameras stay within 1 ms while it corrects the clock (see file)
+sudo cp -v ~/VISSS/scripts/chrony/visss.conf /etc/chrony/conf.d/
+sudo systemctl restart chrony
+grep -h -E '^(confdir|makestep|maxslewrate)' /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf # expect confdir /etc/chrony/conf.d, makestep 1 3, maxslewrate 50
 
 
 ###for leader:
@@ -218,8 +222,11 @@ sudo systemctl status visss_ptp_master@LEADER_NIC_INTERNET
 sudo systemctl enable --now visss_check-5gbit@LEADER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@LEADER_NIC_VISSS.service
 
-#make sure sytem time is always right
-sudo apt install chrony
+sudo apt install chrony #make sure system time is always right
+# limit chrony's slew rate so both cameras stay within 1 ms while it corrects the clock (see file)
+sudo cp -v ~/VISSS/scripts/chrony/visss.conf /etc/chrony/conf.d/
+sudo systemctl restart chrony
+grep -h -E '^(confdir|makestep|maxslewrate)' /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf # expect confdir /etc/chrony/conf.d, makestep 1 3, maxslewrate 50
 
 ###for follower:
 sudo systemctl enable --now visss_ptp_master@FOLLOWER_NIC_VISSS

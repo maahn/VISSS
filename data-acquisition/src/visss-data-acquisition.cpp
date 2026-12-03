@@ -352,6 +352,9 @@ void *ImageCaptureThread(void *context)
   uint last_id = 0;
   signed long last_cameratimestamp = 0; // signed to allow difference
   uint id_offset = 0;
+  // camera-vs-host clock check (PTP mode only), see below
+  bool clock_check_first = true;
+  unsigned long last_clock_mismatch_report_us = 0;
 
   int type;
   float valF = 0;
@@ -661,6 +664,42 @@ void *ImageCaptureThread(void *context)
               exportImgMeta.MatImage = exportImg.clone();
               exportImgMeta.timestamp = img->timestamp + t_reset_uint_applied;
               exportImgMeta.recordtime = tr.time_since_epoch().count() / 1000;
+
+              // Camera-vs-host clock check (PTP mode only): a camera can report
+              // ptpStatus "Slave" while locked to a wrong time, e.g. while the
+              // host's phc2sys/ptp4l chain is still converging after boot or a
+              // service restart. Frame arrival (host clock) minus capture
+              // (camera clock) is normally a few ms of exposure + transfer
+              // latency; seconds mean the camera's time is wrong. Logged only
+              // (rate-limited), never fatal, so an ongoing recording is kept.
+              if (!noptp)
+              {
+                const long long clock_diff_us =
+                    (long long)exportImgMeta.recordtime -
+                    (long long)(img->timestamp / 1000);
+                if (clock_check_first || do_housekeeping)
+                {
+                  std::cout << std::endl
+                            << "INFO | " << get_timestamp()
+                            << " | Frame arrival minus camera timestamp "
+                            << clock_diff_us / 1000.0 << " ms" << std::endl;
+                  clock_check_first = false;
+                }
+                if ((llabs(clock_diff_us) > max_clock_mismatch_us) &&
+                    ((last_clock_mismatch_report_us == 0) ||
+                     (exportImgMeta.recordtime - last_clock_mismatch_report_us >=
+                      clock_mismatch_report_interval_us)))
+                {
+                  std::cout << std::endl
+                            << "ERROR | " << get_timestamp()
+                            << " | Camera clock differs from host clock: frame "
+                               "arrival minus camera timestamp "
+                            << clock_diff_us / 1000.0 << " ms (limit "
+                            << max_clock_mismatch_us / 1000 << " ms)"
+                            << std::endl;
+                  last_clock_mismatch_report_us = exportImgMeta.recordtime;
+                }
+              }
 
               exportImgMeta.id = img->id + id_offset;
 

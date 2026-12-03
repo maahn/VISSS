@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tests for the pure parsing/combination helpers of visss_health.py (no hardware needed).
 
-Sample lines are copied from visss01's journal where noted; the ptp4l *slave* offset line is
-synthetic standard linuxptp -m output (visss01 runs only ptp4l masters, so no real slave line
-exists there - the format is the same "master offset <ns> s<n> ..." report).
+Sample lines are copied from visss01's journal where noted; the ptp4l *slave* lines and the
+rms/max summary lines are synthetic standard linuxptp -m output (visss01 runs only ptp4l masters,
+and its units predate the summary options).
 
 Run with: python3 scripts/test_visss_health.py
 """
@@ -55,6 +55,28 @@ PHC2SYS_OFFSET_UNLOCKED = (
 PTP4L_SLAVE_OFFSET = (
     "1796045779.993134 visss01 ptp4l[2776]: ptp4l[4579026.017]: "
     "master offset       -42 s2 freq   -9940 delay   6487"
+)
+# Synthetic standard linuxptp summary output (phc2sys -u 60, ptp4l --summary_interval 6, both
+# with -q, i.e. only the stdout copy with the daemon's own prefix):
+PHC2SYS_SUMMARY = (
+    "1796045779.216915 visss01 phc2sys[1377]: phc2sys[4579025.241]: "
+    "enp6s0 rms   12 max   30 freq -18265 +/-   5 delay 15920 +/-  10"
+)
+PHC2SYS_SUMMARY_NO_DELAY = (
+    "1796045779.216915 visss01 phc2sys[1377]: phc2sys[4579025.241]: "
+    "enp6s0 rms   12 max   30 freq -18265 +/-   5"
+)
+PTP4L_SLAVE_SUMMARY_BAD = (
+    "1796045779.993134 visss01 ptp4l[2776]: ptp4l[4579026.017]: "
+    "rms 4100 max 2500000 freq  -9940 +/- 900 delay  6487 +/-   3"
+)
+PTP4L_LISTENING_TO_SLAVE = (
+    "1796045700.000000 visss01 ptp4l[2776]: ptp4l[4578946.000]: "
+    "port 1: UNCALIBRATED to SLAVE on MASTER_CLOCK_SELECTED"
+)
+PTP4L_SLAVE_TO_FAULTY = (
+    "1796045760.000000 visss01 ptp4l[2776]: ptp4l[4579006.000]: "
+    "port 1: SLAVE to FAULTY on FAULT_DETECTED (FT_UNSPECIFIED)"
 )
 
 
@@ -111,21 +133,21 @@ class ParseOffsetTest(unittest.TestCase):
     NOW = 1796045780.0
 
     def test_positive_offset_with_age(self):
-        offset_ns, servo, age = visss_health.parse_offset(
+        offset_ns, servo, age, _ = visss_health.parse_offset(
             [PHC2SYS_OFFSET_POSITIVE], self.NOW
         )
         self.assertEqual((offset_ns, servo), (73, "s2"))
         self.assertAlmostEqual(age, self.NOW - 1796045779.216915)
 
     def test_negative_offset(self):
-        offset_ns, servo, age = visss_health.parse_offset(
+        offset_ns, servo, age, _ = visss_health.parse_offset(
             [PHC2SYS_OFFSET_NEGATIVE], self.NOW
         )
         self.assertEqual((offset_ns, servo), (-28, "s2"))
         self.assertAlmostEqual(age, self.NOW - 1796045779.993134)
 
     def test_ptp4l_slave_offset_line(self):
-        offset_ns, servo, age = visss_health.parse_offset(
+        offset_ns, servo, age, _ = visss_health.parse_offset(
             [PTP4L_SLAVE_OFFSET], self.NOW
         )
         self.assertEqual((offset_ns, servo), (-42, "s2"))
@@ -158,6 +180,135 @@ class ParseOffsetTest(unittest.TestCase):
         self.assertIsNone(
             visss_health.parse_offset(["nonsense offset 12 s2"], self.NOW)
         )
+
+    def test_phc2sys_summary_line(self):
+        report = visss_health.parse_offset([PHC2SYS_SUMMARY], self.NOW)
+        self.assertEqual((report.offset_ns, report.rms_ns), (30, 12))
+        self.assertIsNone(report.servo_state)
+
+    def test_phc2sys_summary_line_without_delay(self):
+        report = visss_health.parse_offset([PHC2SYS_SUMMARY_NO_DELAY], self.NOW)
+        self.assertEqual((report.offset_ns, report.rms_ns), (30, 12))
+
+    def test_ptp4l_summary_line(self):
+        report = visss_health.parse_offset([PTP4L_SLAVE_SUMMARY_BAD], self.NOW)
+        self.assertEqual((report.offset_ns, report.rms_ns), (2500000, 4100))
+
+    def test_last_line_wins_across_formats(self):
+        lines = [PHC2SYS_OFFSET_NEGATIVE, PHC2SYS_SUMMARY]
+        self.assertIsNone(visss_health.parse_offset(lines, self.NOW).servo_state)
+        lines = [PHC2SYS_SUMMARY, PHC2SYS_OFFSET_NEGATIVE]
+        self.assertEqual(visss_health.parse_offset(lines, self.NOW).servo_state, "s2")
+
+
+class CheckOffsetTest(unittest.TestCase):
+    NOW = 1796045780.0
+
+    def test_summary_within_limit_is_ok(self):
+        detail = visss_health.check_offset("u", [PHC2SYS_SUMMARY], self.NOW, 10000)
+        self.assertEqual(detail["state"], "ok")
+        self.assertIn("max offset 30 ns", detail["message"])
+
+    def test_summary_max_over_limit_fails(self):
+        detail = visss_health.check_offset(
+            "u", [PTP4L_SLAVE_SUMMARY_BAD], self.NOW, 10000
+        )
+        self.assertEqual(detail["state"], "fail")
+        self.assertIn("exceeds the limit", detail["message"])
+
+    def test_old_summary_fails(self):
+        detail = visss_health.check_offset(
+            "u", [PHC2SYS_SUMMARY], self.NOW + 200, 10000
+        )
+        self.assertEqual(detail["state"], "fail")
+        self.assertIn("s old", detail["message"])
+
+    def test_summary_within_its_interval_is_not_stale(self):
+        detail = visss_health.check_offset(
+            "u", [PHC2SYS_SUMMARY], self.NOW + 100, 10000
+        )
+        self.assertEqual(detail["state"], "ok")
+
+    def test_unlocked_per_second_line_fails(self):
+        detail = visss_health.check_offset(
+            "u", [PHC2SYS_OFFSET_UNLOCKED], self.NOW, 10000
+        )
+        self.assertEqual(detail["state"], "fail")
+        self.assertIn("not locked", detail["message"])
+
+
+class SystemctlShowTest(unittest.TestCase):
+    OUTPUT = (
+        "Id=visss_ptp_master@LEADER_NIC_VISSS.service\n"
+        "ActiveState=active\n"
+        "UnitFileState=enabled\n"
+        "InvocationID=abc\n"
+        "\n"
+        "Id=visss_sync_systemclock_to@LEADER_NIC_VISSS.service\n"
+        "ActiveState=failed\n"
+        "UnitFileState=disabled\n"
+        "InvocationID=\n"
+    )
+
+    def test_blocks_are_keyed_by_id(self):
+        units = visss_health.parse_systemctl_show(self.OUTPUT)
+        self.assertEqual(
+            units["visss_ptp_master@LEADER_NIC_VISSS.service"]["InvocationID"], "abc"
+        )
+        self.assertEqual(
+            units["visss_sync_systemclock_to@LEADER_NIC_VISSS.service"]["ActiveState"],
+            "failed",
+        )
+
+    def test_enabled_units_use_two_systemctl_calls(self):
+        calls = []
+
+        def fake_run(command):
+            calls.append(command)
+            if command[1] == "list-units":
+                return (
+                    0,
+                    "visss_ptp_master@LEADER_NIC_VISSS.service loaded active running x\n"
+                    "visss_sync_systemclock_to@LEADER_NIC_VISSS.service loaded failed x\n",
+                    "",
+                )
+            return 0, self.OUTPUT, ""
+
+        with mock.patch.object(visss_health, "run_cmd", fake_run):
+            units = visss_health.enabled_ptp_units()
+        self.assertEqual(list(units), ["visss_ptp_master@LEADER_NIC_VISSS.service"])
+        self.assertEqual(len(calls), 2)
+
+
+class CheckPtpSlaveTest(unittest.TestCase):
+    UNIT = "visss_ptp_slave@FOLLOWER_NIC_INTERNET.service"
+
+    def run_check(self, lines):
+        units = {
+            self.UNIT: {"Id": self.UNIT, "ActiveState": "active", "InvocationID": "abc"}
+        }
+        with mock.patch.object(
+            visss_health, "enabled_ptp_units", return_value=units
+        ), mock.patch.object(
+            visss_health, "unit_journal_lines", return_value=lines
+        ), mock.patch.object(
+            visss_health.time, "time", return_value=1796045780.0
+        ):
+            return visss_health.check_ptp(10000)
+
+    def test_slave_checks_port_state_and_offset(self):
+        details = self.run_check(
+            [PTP4L_LISTENING_TO_SLAVE, PTP4L_SLAVE_OFFSET, PHC2SYS_SUMMARY]
+        )
+        self.assertEqual([d["state"] for d in details], ["ok", "ok"])
+        self.assertEqual(details[0]["message"], "port state SLAVE")
+
+    def test_faulty_slave_fails(self):
+        details = self.run_check(
+            [PTP4L_LISTENING_TO_SLAVE, PTP4L_SLAVE_TO_FAULTY, PHC2SYS_SUMMARY]
+        )
+        self.assertEqual(details[0]["state"], "fail")
+        self.assertIn("FAULTY, not SLAVE", details[0]["message"])
 
 
 class CombineCheckTest(unittest.TestCase):
@@ -469,7 +620,9 @@ class CheckNicSpeedTest(unittest.TestCase):
         cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 2500}]
         details = self._with_sysfs(cameras, {"enp4s0": ("up", "1000")})
         self.assertEqual(details[0]["state"], "warn")
-        self.assertEqual(details[0]["message"], "1000 Mb/s, expected 2500 (one step down)")
+        self.assertEqual(
+            details[0]["message"], "1000 Mb/s, expected 2500 (one step down)"
+        )
 
     def test_non_standard_expected_speed_has_no_warn_step(self):
         cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 100}]

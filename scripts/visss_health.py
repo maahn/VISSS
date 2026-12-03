@@ -68,7 +68,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 try:
     import yaml
@@ -80,9 +80,10 @@ DEFAULT_SETTINGS_FILE = "/home/visss/.visss.yaml"
 DEFAULT_OUT_FILE = "/run/visss/health.json"
 HEALTH_VERSION = 2
 COMMAND_TIMEOUT = 10
-# phc2sys/ptp4l print their offset line about once a second; a much older last line means the
-# daemon stopped reporting.
-OFFSET_MAX_AGE = 30.0
+# The PTP units log an rms/max offset summary every 60 s (phc2sys -u 60) or 64 s (ptp4l
+# --summary_interval 6), older units an offset line every second; a last line much older than
+# that means the daemon stopped reporting.
+OFFSET_MAX_AGE = 150.0
 DEFAULT_PTP_MAX_OFFSET_NS = 10000
 DHCP_UNITS = ("isc-dhcp-server", "dnsmasq", "kea-dhcp4-server")
 # All checks, in the order the GUI shows them (left to right).
@@ -100,7 +101,8 @@ GVCP_DISCOVERY_FLAGS = 0x11
 GVCP_DISCOVERY_PAYLOAD = 0xF8
 DISCOVERY_TIMEOUT = 1.0
 # Matches the port state changes ptp4l logs in its -m output, e.g. (real line from visss01,
-# journald -o short-unix; every message is logged twice, with and without ptp4l's own prefix):
+# journald -o short-unix; without -q in the unit every message is logged twice, with and without
+# ptp4l's own prefix):
 #   1795756827.911055 visss01 ptp4l[1367]: ptp4l[4290073.935]: port 1: LISTENING to MASTER on ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES
 PTP_STATE_PATTERN = re.compile(
     r" to (MASTER|SLAVE|PASSIVE|LISTENING|UNCALIBRATED|FAULTY|DISABLED|INITIALIZING)\b"
@@ -110,6 +112,13 @@ GRAND_MASTER_PATTERN = re.compile(r"assuming the grand master role")
 # visss01):
 #   1796045779.216915 visss01 phc2sys[1377]: phc2sys[4579025.241]: enp6s0 sys offset        73 s2 freq  -18265 delay  15920
 OFFSET_PATTERN = re.compile(r"offset\s+(-?\d+)\s+s(\d)")
+# Matches the summary that replaces those lines with phc2sys -u N / ptp4l --summary_interval N:
+# rms and max of |offset| over the summary window, e.g. (standard linuxptp output):
+#   ... phc2sys[4579025.241]: enp6s0 rms   12 max   30 freq -18265 +/-   5 delay 15920 +/-  10
+#   ... ptp4l[4579026.017]: rms   15 max   41 freq  -9940 +/-   7 delay  6487 +/-   3
+SUMMARY_PATTERN = re.compile(r"\brms\s+(\d+)\s+max\s+(\d+)\s+freq\b")
+# Port state each ptp4l unit type must be in.
+EXPECTED_PORT_STATE = {"visss_ptp_master@": "MASTER", "visss_ptp_slave@": "SLAVE"}
 
 
 def run_cmd(command: List[str]) -> Tuple[Optional[int], str, str]:
@@ -312,24 +321,42 @@ def parse_ptp4l_state(lines: List[str]) -> Optional[str]:
     return state
 
 
-def parse_offset(lines: List[str], now: float) -> Optional[Tuple[int, str, float]]:
-    """Return (offset_ns, servo_state, age_s) from the last offset line, or None.
+class OffsetReport(NamedTuple):
+    """Last offset report of a phc2sys or ptp4l-slave unit.
 
-    The first field of a journald "-o short-unix" line is the Unix timestamp; age_s is how long
+    offset_ns: the offset of a per-second line, or max |offset| of a summary line.
+    servo_state: "s0"/"s1"/"s2" for a per-second line, None for a summary line (no state there).
+    age: seconds since the line was written.
+    rms_ns: rms of |offset| for a summary line, None for a per-second line.
+    """
+
+    offset_ns: int
+    servo_state: Optional[str]
+    age: float
+    rms_ns: Optional[int] = None
+
+
+def parse_offset(lines: List[str], now: float) -> Optional[OffsetReport]:
+    """Return the last offset report (per-second line or summary line), or None.
+
+    The first field of a journald "-o short-unix" line is the Unix timestamp; age is how long
     ago that line was written. Returns None if no line has both a parsable timestamp and an
     offset report.
     """
     for line in reversed(lines):
-        match = OFFSET_PATTERN.search(line)
-        if not match:
+        summary = SUMMARY_PATTERN.search(line)
+        single = None if summary else OFFSET_PATTERN.search(line)
+        if not summary and not single:
             continue
         try:
             timestamp = float(line.split(None, 1)[0])
         except (ValueError, IndexError):
             continue
-        offset_ns = int(match.group(1))
-        servo_state = "s%s" % match.group(2)
-        return offset_ns, servo_state, max(0.0, now - timestamp)
+        age = max(0.0, now - timestamp)
+        if summary:
+            return OffsetReport(int(summary.group(2)), None, age, int(summary.group(1)))
+        assert single is not None
+        return OffsetReport(int(single.group(1)), "s%s" % single.group(2), age)
     return None
 
 
@@ -343,7 +370,8 @@ def make_detail(check: str, name: str, state: str, message: str) -> Dict[str, st
 def combine_check(details: List[Dict[str, str]]) -> Dict[str, object]:
     """Combine one check's details into its checks entry: any fail -> fail, else any warn ->
     warn, else any ok -> ok, else na. The message lists the failing items first ("; "-separated).
-    "ok"/"total" count the ok and the ok+warn+fail details (na details are not counted)."""
+    "ok"/"total" count the ok and the ok+warn+fail details (na details are not counted).
+    """
     failures = [detail for detail in details if detail["state"] == "fail"]
     warnings = [detail for detail in details if detail["state"] == "warn"]
     successes = [detail for detail in details if detail["state"] == "ok"]
@@ -771,8 +799,27 @@ def _downgrade_misplaced_cameras(
     return details
 
 
-def enabled_ptp_units() -> List[str]:
-    """Return the enabled visss_ptp_*/visss_sync_* service units."""
+UNIT_PROPERTIES = ("Id", "UnitFileState", "ActiveState", "InvocationID")
+
+
+def parse_systemctl_show(text: str) -> Dict[str, Dict[str, str]]:
+    """Parse `systemctl show -p ... unit...` output (one Key=Value block per unit, blocks
+    separated by empty lines) into {unit Id: {key: value}}."""
+    units: Dict[str, Dict[str, str]] = {}
+    for block in text.split("\n\n"):
+        properties = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                properties[key.strip()] = value.strip()
+        if properties.get("Id"):
+            units[properties["Id"]] = properties
+    return units
+
+
+def enabled_ptp_units() -> Dict[str, Dict[str, str]]:
+    """Return {unit: properties} of the enabled visss_ptp_*/visss_sync_* service units - two
+    systemctl calls in total, however many units there are."""
     returncode, stdout, _ = run_cmd(
         [
             "systemctl",
@@ -785,29 +832,33 @@ def enabled_ptp_units() -> List[str]:
         ]
     )
     if returncode != 0:
-        return []
-    units = []
+        return {}
+    names = []
     for line in stdout.splitlines():
         fields = line.split()
-        if not fields or not fields[0].endswith(".service"):
-            continue
-        unit = fields[0]
-        unit_code, unit_stdout, _ = run_cmd(["systemctl", "is-enabled", unit])
-        if unit_code == 0 and unit_stdout.strip() == "enabled":
-            units.append(unit)
-    return units
+        if fields and fields[0].endswith(".service"):
+            names.append(fields[0])
+    if not names:
+        return {}
+    returncode, stdout, _ = run_cmd(
+        ["systemctl", "show", "-p", ",".join(UNIT_PROPERTIES), "--no-pager"] + names
+    )
+    if returncode != 0:
+        return {}
+    return {
+        unit: properties
+        for unit, properties in parse_systemctl_show(stdout).items()
+        if properties.get("UnitFileState") == "enabled"
+    }
 
 
-def unit_journal_lines(unit: str, current_run_only: bool = True) -> Optional[List[str]]:
-    """Return journald lines of the unit's current run only (default), or of its whole retained
-    journal; None if unreadable."""
-    if current_run_only:
-        returncode, invocation, _ = run_cmd(
-            ["systemctl", "show", "-p", "InvocationID", "--value", unit]
-        )
-        if returncode != 0 or not invocation.strip():
-            return None
-        command = ["journalctl", "_SYSTEMD_INVOCATION_ID=%s" % invocation.strip()]
+def unit_journal_lines(
+    unit: str, invocation: Optional[str] = None
+) -> Optional[List[str]]:
+    """Return journald lines of one run of the unit (its InvocationID) or, with invocation None,
+    of its whole retained journal; None if unreadable."""
+    if invocation is not None:
+        command = ["journalctl", "_SYSTEMD_INVOCATION_ID=%s" % invocation]
     else:
         command = ["journalctl", "-u", unit]
     command += ["-o", "short-unix", "-n", "300", "--no-pager"]
@@ -817,9 +868,89 @@ def unit_journal_lines(unit: str, current_run_only: bool = True) -> Optional[Lis
     return journal.splitlines()
 
 
+def expected_port_state(unit: str) -> Optional[str]:
+    """Port state a ptp4l unit must be in, or None for a phc2sys unit."""
+    for prefix, state in EXPECTED_PORT_STATE.items():
+        if unit.startswith(prefix):
+            return state
+    return None
+
+
+def check_port_state(unit: str, lines: List[str], expected: str) -> Dict[str, str]:
+    """Detail for a ptp4l unit's last logged port state."""
+    state = parse_ptp4l_state(lines)
+    from_current_run = state is not None
+    if state is None:
+        # The current run's startup lines may have been rotated out of the journal (these units
+        # run for months; a stable ptp4l logs no new state lines). Fall back to the last state
+        # line the unit ever logged: any later state change would be more recent - and thus
+        # retained.
+        state = parse_ptp4l_state(unit_journal_lines(unit) or [])
+    if state == expected:
+        message = "port state %s" % state
+        if not from_current_run:
+            message += " (last logged state, current run's lines rotated away)"
+        return make_detail("ptp", unit, "ok", message)
+    if state is None:
+        # A port that changed state logs it, so within journal retention a broken port always
+        # leaves a line. No line at all means the unit has been in the same (unverifiable) state
+        # since before the journal's retention window - report na rather than a permanent false
+        # alarm on a healthy unit.
+        return make_detail(
+            "ptp",
+            unit,
+            "na",
+            "active, but no port state line in the retained journal "
+            "(cannot verify the port state)",
+        )
+    return make_detail(
+        "ptp",
+        unit,
+        "fail",
+        "last port state is %s, not %s (line: %s)"
+        % (state, expected, last_line_matching(lines, PTP_STATE_PATTERN)),
+    )
+
+
+def check_offset(
+    unit: str, lines: List[str], now: float, max_offset_ns: int
+) -> Dict[str, str]:
+    """Detail for the last offset report of a phc2sys or ptp4l-slave unit."""
+    report = parse_offset(lines, now)
+    if report is None:
+        return make_detail(
+            "ptp",
+            unit,
+            "fail",
+            "active but no offset line in its current run's journal",
+        )
+    if report.servo_state is None:
+        what = "max offset %d ns (rms %d ns) over the last summary window" % (
+            report.offset_ns,
+            report.rms_ns or 0,
+        )
+    else:
+        what = "offset %d ns, state %s" % (report.offset_ns, report.servo_state)
+    if report.age > OFFSET_MAX_AGE:
+        return make_detail(
+            "ptp",
+            unit,
+            "fail",
+            "last offset report is %.0f s old (%s)" % (report.age, what),
+        )
+    if report.servo_state is not None and report.servo_state != "s2":
+        return make_detail("ptp", unit, "fail", "%s: servo not locked (s2)" % what)
+    if abs(report.offset_ns) > max_offset_ns:
+        return make_detail(
+            "ptp", unit, "fail", "%s exceeds the limit of %d ns" % (what, max_offset_ns)
+        )
+    return make_detail("ptp", unit, "ok", what)
+
+
 def check_ptp(max_offset_ns: int) -> List[Dict[str, str]]:
-    """One detail per enabled visss_ptp_*/visss_sync_* unit: active, and its current run's
-    journal shows a healthy PTP state."""
+    """One or two details per enabled visss_ptp_*/visss_sync_* unit: active, and its current
+    run's journal shows the expected port state (ptp4l) and/or a small enough offset (phc2sys
+    and ptp4l slave)."""
     units = enabled_ptp_units()
     if not units:
         return [
@@ -827,21 +958,18 @@ def check_ptp(max_offset_ns: int) -> List[Dict[str, str]]:
         ]
     details = []
     now = time.time()
-    for unit in units:
-        returncode, stdout, stderr = run_cmd(["systemctl", "is-active", unit])
-        active_state = stdout.strip() or stderr.strip() or "unknown"
-        active = returncode == 0 and active_state == "active"
-        lines = unit_journal_lines(unit)
-        if not active:
+    for unit in sorted(units):
+        properties = units[unit]
+        active_state = properties.get("ActiveState") or "unknown"
+        if active_state != "active":
             details.append(
                 make_detail(
-                    "ptp",
-                    unit,
-                    "fail",
-                    "not active (systemctl is-active: %s)" % active_state,
+                    "ptp", unit, "fail", "not active (ActiveState: %s)" % active_state
                 )
             )
             continue
+        invocation = properties.get("InvocationID", "")
+        lines = unit_journal_lines(unit, invocation) if invocation else None
         if lines is None:
             details.append(
                 make_detail(
@@ -852,99 +980,12 @@ def check_ptp(max_offset_ns: int) -> List[Dict[str, str]]:
                 )
             )
             continue
-        if unit.startswith("visss_ptp_master@"):
-            state = parse_ptp4l_state(lines)
-            from_current_run = state is not None
-            if state is None:
-                # The current run's startup lines may have been rotated out of the journal
-                # (these units run for months; a stable master logs no new state lines). Fall
-                # back to the last state line the unit ever logged: any later state change
-                # would be more recent - and thus retained.
-                fallback = unit_journal_lines(unit, current_run_only=False)
-                state = parse_ptp4l_state(fallback or [])
-            if state == "MASTER":
-                message = "port state MASTER"
-                if not from_current_run:
-                    message += " (last logged state, current run's lines rotated away)"
-                details.append(make_detail("ptp", unit, "ok", message))
-            elif state is None:
-                # A master that lost its role logs a state change, so within journal retention a
-                # broken master always leaves a line. No line at all means the unit has been in
-                # the same (unverifiable) state since before the journal's retention window -
-                # report na rather than a permanent false alarm on a healthy unit.
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "na",
-                        "active, but no port state line in the retained journal "
-                        "(cannot verify the port state)",
-                    )
-                )
-            else:
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "fail",
-                        "last port state is %s, not MASTER (line: %s)"
-                        % (state, last_line_matching(lines, PTP_STATE_PATTERN)),
-                    )
-                )
-        else:
-            # visss_ptp_slave@* and the phc2sys visss_sync_* units all report per-second offset
-            # lines.
-            offset = parse_offset(lines, now)
-            if offset is None:
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "fail",
-                        "active but no offset line in its current run's journal",
-                    )
-                )
-                continue
-            offset_ns, servo_state, age = offset
-            if age > OFFSET_MAX_AGE:
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "fail",
-                        "last offset report is %.0f s old (offset %d ns, state %s)"
-                        % (age, offset_ns, servo_state),
-                    )
-                )
-            elif servo_state != "s2":
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "fail",
-                        "offset %d ns but servo state %s, not locked (s2)"
-                        % (offset_ns, servo_state),
-                    )
-                )
-            elif abs(offset_ns) > max_offset_ns:
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "fail",
-                        "offset %d ns exceeds the limit of %d ns (state %s)"
-                        % (offset_ns, max_offset_ns, servo_state),
-                    )
-                )
-            else:
-                details.append(
-                    make_detail(
-                        "ptp",
-                        unit,
-                        "ok",
-                        "offset %d ns, state %s" % (offset_ns, servo_state),
-                    )
-                )
+        expected = expected_port_state(unit)
+        if expected is not None:
+            details.append(check_port_state(unit, lines, expected))
+        if not unit.startswith("visss_ptp_master@"):
+            # visss_ptp_slave@* and the phc2sys visss_sync_* units report offsets.
+            details.append(check_offset(unit, lines, now, max_offset_ns))
     return details
 
 

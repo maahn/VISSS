@@ -200,6 +200,11 @@ unsigned long t_reset_uint_ = 0;
  * @brief Time reset applied unsigned integer
  */
 unsigned long t_reset_uint_applied = 0;
+// Camera-vs-host clock check in ImageCaptureThread (PTP mode only): frame
+// arrival time (host clock) minus camera timestamp above this limit is logged as
+// ERROR, at most once per report interval.
+const long long max_clock_mismatch_us = 100000;             // 100 ms
+const unsigned long clock_mismatch_report_interval_us = 10000000; // 10 s
 
 /**
  * @brief Maximum supported histogram size (bounds fixed-size arrays sized by histSize)

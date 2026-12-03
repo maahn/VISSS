@@ -394,9 +394,20 @@ sudo systemctl enable --now visss_ptp_master@FOLLOWER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
 sudo systemctl enable --now visss_sync_systemclock_to@FOLLOWER_NIC_VISSS
 ```
+The PTP units log with `-q` (no duplicate syslog copy of every line) and, instead of one offset
+line per second, an rms/max summary every minute (`phc2sys -u 60`, ptp4l slave
+`--summary_interval 6`); the health check tests that max offset against `ptpMaxOffsetNs`.
 The units give each ptp4l instance its own control socket (`/var/run/ptp4l_<UNIT>`,
 `--uds_address`/phc2sys `-z`) - several ptp4l instances sharing the default `/var/run/ptp4l`
 meant the last one started won and `phc2sys -w` could gate on the wrong instance.
+Keep the system clock right with chrony, with its slew rate limited (both cameras otherwise
+drift apart by up to several ms while chrony corrects the clock - see `scripts/chrony/visss.conf`):
+```bash
+sudo apt install chrony
+sudo cp -v ~/VISSS/scripts/chrony/visss.conf /etc/chrony/conf.d/
+sudo systemctl restart chrony
+grep -h -E '^(confdir|makestep|maxslewrate)' /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf # expect confdir /etc/chrony/conf.d, makestep 1 3, maxslewrate 50
+```
 3. b Enable services for leader only computer:
 ```bash
 sudo systemctl enable --now visss_sync_systemclock_to@LEADER_NIC_VISSS
@@ -408,6 +419,14 @@ sudo systemctl status visss_sync_systemclock_to@LEADER_NIC_VISSS
 sudo systemctl status visss_sync_systemclock_to@LEADER_NIC_INTERNET
 sudo systemctl status visss_ptp_master@LEADER_NIC_VISSS
 sudo systemctl status visss_ptp_master@LEADER_NIC_INTERNET
+```
+Keep the system clock right with chrony, with its slew rate limited (both cameras otherwise
+drift apart by up to several ms while chrony corrects the clock - see `scripts/chrony/visss.conf`):
+```bash
+sudo apt install chrony
+sudo cp -v ~/VISSS/scripts/chrony/visss.conf /etc/chrony/conf.d/
+sudo systemctl restart chrony
+grep -h -E '^(confdir|makestep|maxslewrate)' /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf # expect confdir /etc/chrony/conf.d, makestep 1 3, maxslewrate 50
 ```
 for 5G cameras only, runs every minute - do **not** enable this on machines with a 1G camera
 NIC (e.g. visss1); their speed is covered by the health check through `nicSpeed: 1000`
@@ -436,7 +455,8 @@ sudo systemctl enable --now visss_check-5gbit@FOLLOWER_NIC_VISSS.timer
 sudo systemctl status visss_check-5gbit@FOLLOWER_NIC_VISSS.service
 ```
 
-make sure chrony and ntp are not running
+make sure chrony and ntp are not running (the follower's system clock is set from PTP by
+`visss_sync_nic_clock_to_systemclock`)
 ```bash
 ps -ef | grep -E 'chronyd|ntpd|timesyncd'
 ```

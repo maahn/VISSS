@@ -11,7 +11,11 @@ EnvironmentFile=/home/visss/VISSS_INTERFACES.env
 # made ptp4l flap SLAVE -> FAULTY ("timed out while polling for tx timestamp") and broke
 # the phc2sys chain, aborting camera acquisition (162 FAULTYs on 2026-12-02). The master
 # unit runs with 50 ms; 100 ms here absorbs the worst transient delays (messages ~1 Hz).
-ExecStart=/usr/sbin/ptp4l -i $%i -m -s --tx_timestamp_timeout 100 --uds_address /var/run/ptp4l_%i
+# -q: no syslog copy - with -m every line otherwise reached the journal twice (stdout + syslog).
+# --summary_interval 6: instead of one "master offset" line per second, log rms/max of the offset
+#     every 2^6 = 64 s; visss_health.py checks that max, so short excursions are not missed
+#     between its once-a-minute runs. Port state changes (SLAVE, FAULTY, ...) are still logged.
+ExecStart=/usr/sbin/ptp4l -i $%i -m -q -s --tx_timestamp_timeout 100 --summary_interval 6 --uds_address /var/run/ptp4l_%i
 Restart=always
 RestartSec=5
 

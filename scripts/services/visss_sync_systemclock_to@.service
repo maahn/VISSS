@@ -8,7 +8,10 @@ EnvironmentFile=/home/visss/VISSS_INTERFACES.env
 # -w:       Wait for ptp4l to be fully initialized
 # -z:       ptp4l's per-instance UDS socket (see visss_ptp_master@.service) - this is the
 #           instance that manages the NIC this unit syncs, so -w gates on the right ptp4l
-ExecStart=/usr/sbin/phc2sys -s CLOCK_REALTIME -c $%i -O 0 -S 0.001 -w -m -z /var/run/ptp4l_%i
+# -q: no syslog copy - with -m every line otherwise reached the journal twice (stdout + syslog).
+# -u 60: instead of one offset line per second, log rms/max of the offset every 60 updates
+#     (60 s); visss_health.py checks that max, so short excursions are not missed.
+ExecStart=/usr/sbin/phc2sys -q -u 60 -s CLOCK_REALTIME -c $%i -O 0 -S 0.001 -w -m -z /var/run/ptp4l_%i
 Restart=always
 RestartSec=5
 
