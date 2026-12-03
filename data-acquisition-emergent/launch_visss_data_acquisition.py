@@ -4,6 +4,7 @@ VISSS GUI
 
 
 """
+
 import argparse
 import collections
 import datetime
@@ -2484,7 +2485,9 @@ class GUI(object):
             yaml.dump(
                 self.settings, stream, default_flow_style=False, allow_unicode=True
             )
-        self.loggerRoot.info("save_settings: %s" % self.settings)
+        # don't log window moves/resizes, they would flood the log
+        if event is None:
+            self.loggerRoot.info("save_settings: %s" % self.settings)
         return
 
     def killall(self):
