@@ -4,9 +4,11 @@ VISSS GUI
 
 
 """
+
 import argparse
 import collections
 import datetime
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -103,15 +105,51 @@ HEALTHLABELS = (
     ("nic_speed", "NIC SPEED"),
     ("ptp", "PTP"),
 )
-# Per-camera checks: with more than one camera, the field shows "<LABEL> <ok>/<total>" from
-# health.json's "ok"/"total" counts, so a single missing camera is visible without hovering.
-HEALTHCOUNTED = ("camera", "nic_speed")
+# Checks with per-item details: with more than one item, the field shows "<LABEL> <ok>/<total>"
+# from health.json's "ok"/"total" counts, so a single failing item is visible without hovering.
+# camera/nic_speed are per camera; ptp is per camera NIC as well - each camera NIC runs its own
+# ptp4l master plus its own phc2sys sync unit, so 2 cameras mean 4 PTP units.
+HEALTHCOUNTED = ("camera", "nic_speed", "ptp")
 TRIGGERINTERVALLFACTOR = 2  # data can be factor 2 older than interval
+
+# Crash-restart backoff (see EmergentInstrument.update()): after a crash the process is
+# respawned with a delay that grows with the number of consecutive failed attempts, so a
+# camera that stays gone for hours doesn't flood the daily log with a full startup banner
+# every few seconds. The first 10 attempts keep the old 5s fast path (most failures are
+# transient glitches that recover within a minute or two), after that retries get rarer:
+# attempts  1-10 : every  5s, 11-20 : every 10s, 21-30 : every 30s, 31+ : every 60s.
+# A run that lived at least RETRY_EPISODE_RESET seconds means the cameras actually came
+# back, so the next crash starts a fresh episode, backoff included, from 5s again.
+RETRY_TIERS = ((10, 5000), (20, 10000), (30, 30000))  # (attempts up to, delay in ms)
+RETRY_DELAY_MAX = 60000
+RETRY_EPISODE_RESET = 300
 
 # The per-camera "interface" key in the deployment YAML may be a variable name from
 # VISSS_INTERFACES.env (preferred: NIC names are then defined in exactly one place, the same
 # file the PTP systemd units read) or a plain NIC name (enp4s0), which is used unchanged.
 DEFAULT_ENV_FILE = "/home/visss/VISSS_INTERFACES.env"
+
+# Sonic logger (see SonicLogger): only used when the deployment YAML has a "sonic" block with
+# at least "port". There is at most one sonic per instrument, however many cameras there are.
+# realpath: the scripts live in sonic/, a sibling of this file's true directory.
+SONICDIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "sonic"
+)
+SONICDEFAULTS = {
+    "tempdir": "/data/temp/sonic/",  # hourly raw files while they are written
+    "errorfile": "/data/sonic_errors.txt",
+    "outdir": None,  # gzip target (YYYY/MM/DD tree); None = do not compress
+}
+SONICTIMEOUT = (
+    30  # s without good data, or since the last bad line, until SONIC turns red
+)
+SONICGZIPINTERVAL = 3600  # s between compression runs
+SONICGZIPFIRST = 60  # s after start until the first compression run
+SONICGZIPMINAGE = 300  # s - never gzip a file modified more recently than this
+SONICUPDATEINTERVAL = (
+    5  # s between panel updates; the logger sends a DATA line every 5 s
+)
+SONICHTMLINTERVAL = 30  # s between sonic.html updates (and on every state change)
 
 
 def _parse_env_file(text):
@@ -1172,6 +1210,12 @@ class EmergentInstrument:
         # user/wiper-triggered quit() isn't mistaken for a crash by update()'s retry logic.
         self._stopRequested = False
 
+        # Crash-restart backoff state, see update(): _failCount counts consecutive crashes
+        # without a long-lived run in between, _spawnMonotonic timestamps the current run so
+        # update() can tell a fresh episode (reset) from a continuing failure streak.
+        self._failCount = 0
+        self._spawnMonotonic = None
+
         self._applyConfig(cameraConfigs)
 
         # Shared Python-side log file for the whole merged process - filed under the first
@@ -1706,6 +1750,9 @@ class EmergentInstrument:
             y.start()
 
         self.witeParamFile()
+        # A genuine (user/autopilot) start is a fresh episode for the crash-restart backoff,
+        # see update() - unlike a crash respawn, which goes through _spawn() directly.
+        self._failCount = 0
         self._stopRequested = False
         self._spawn()
 
@@ -1719,6 +1766,7 @@ class EmergentInstrument:
         self.process = Popen(
             self.command, stdout=PIPE, stderr=STDOUT, start_new_session=True
         )
+        self._spawnMonotonic = time.monotonic()
         q = Queue()
         t = Thread(target=self.reader_thread, args=[q])
         t.daemon = True
@@ -1745,8 +1793,13 @@ class EmergentInstrument:
         """
         Update GUI with items from the queue. On the process exiting (line is None): if this was
         a requested stop (quit()/kill() already set self._stopRequested), just finalize idle
-        state; otherwise treat it as a crash and respawn after 5s - the Python-side equivalent of
-        the old bash wrapper's `sleep 5` retry loop, now that there's no bash layer to own it.
+        state; otherwise treat it as a crash and respawn after an escalating backoff (the
+        Python-side equivalent of the old bash wrapper's `sleep 5` retry loop, now that there's
+        no bash layer to own it): attempts 1-10 after 5s each, 11-20 after 10s, 21-30 after
+        30s, then 60s - see RETRY_TIERS. The counter resets whenever a run lasted
+        RETRY_EPISODE_RESET seconds or longer (cameras were actually back), so a long uptime
+        followed by a single crash retries fast again, and a camera that stays gone stops
+        flooding the daily log with startup banners.
 
         Parameters
         ----------
@@ -1760,8 +1813,28 @@ class EmergentInstrument:
                 if self._stopRequested:
                     self._resetIdleUI()
                 else:
-                    self.logger.info("Restarting VISSS")
-                    self._after("respawn", 5000, self._spawn)
+                    # A run that lived RETRY_EPISODE_RESET seconds or longer means the cameras
+                    # were actually back - this crash is a new episode, not a continuation of
+                    # the previous failure streak (see RETRY_TIERS/RETRY_EPISODE_RESET above).
+                    if (
+                        self._spawnMonotonic is not None
+                        and time.monotonic() - self._spawnMonotonic
+                        >= self.RETRY_EPISODE_RESET
+                    ):
+                        self._failCount = 0
+                    self._failCount += 1
+                    delay = self.RETRY_DELAY_MAX
+                    for maxAttempts, tierDelay in self.RETRY_TIERS:
+                        if self._failCount <= maxAttempts:
+                            delay = tierDelay
+                            break
+                    # Keep the literal "Restarting VISSS": display() matches it to write
+                    # "start, cpp" into the daily status file.
+                    self.logger.info(
+                        "Restarting VISSS (crash #%d, next attempt in %.0fs)"
+                        % (self._failCount, delay / 1000)
+                    )
+                    self._after("respawn", delay, self._spawn)
                 return
             else:
                 line = line.replace(b"\r", b"\n")
@@ -2028,6 +2101,351 @@ class EmergentInstrument:
         self.CleanButton.state(["!disabled"])
 
 
+def parseSonicLine(data):
+    """
+    Turn one sonic line "u;v;w;Tv;STAT;CHECK" into display text.
+
+    STAT is a hex byte: bit 0 or bit 5 = sensor error, bit 6 = heating criterion
+    exceeded, bit 7 = heating on.
+
+    Returns
+    -------
+    (str, bool)
+        Display text (the raw line if it cannot be parsed) and the sensor error flag.
+    """
+    fields = data.strip().split(";")
+    try:
+        u, v, w, tv = (float(f) for f in fields[:4])
+        stat = int(fields[4], 16)
+    except (ValueError, IndexError):
+        return data.strip()[:120], False
+    sensorError = bool(stat & 0x21)
+    flags = []
+    if sensorError:
+        flags.append("SENSOR ERROR")
+    if stat & 0x80:
+        flags.append("heating on")
+    if stat & 0x40:
+        flags.append("heating criterion")
+    text = "u %+.2f  v %+.2f  w %+.2f m/s   Tv %+.2f °C" % (u, v, w, tv)
+    if flags:
+        text += "   " + ", ".join(flags)
+    return text, sensorError
+
+
+class SonicLogger:
+    """
+    Runs sonic/sonic_serial_datalogger.py as a subprocess and shows its state in a panel at
+    the bottom of the main window: a SONIC field (green = good data in the last SONICTIMEOUT
+    s, red = no data, bad data or logger not running, gray = just started), the current file
+    name and the latest measurement. The logger is restarted with the same backoff as the
+    cameras (RETRY_TIERS) when it stops. If the "sonic" block has an "outdir", the finished
+    hourly files are gzipped there every SONICGZIPINTERVAL s in a background thread (this
+    replaces the sonic_gzip_files.py cron job).
+
+    Built by GUI.buildApps() and torn down by GUI.destroyApps(), like the camera apps, so
+    loading another deployment YAML works without restarting the GUI.
+    """
+
+    def __init__(self, parent, sonicConfig):
+        """
+        Parameters
+        ----------
+        parent : GUI
+            The main GUI (for mainframe, loggerRoot, configuration).
+        sonicConfig : dict
+            The YAML "sonic" block, must contain "port".
+        """
+        self.parent = parent
+        self.config = deepcopy(SONICDEFAULTS)
+        self.config.update(sonicConfig)
+        self.logger = parent.loggerRoot.getChild("sonic")
+
+        self._alive = True
+        self._afterIds = {}
+        self.process = None
+        self._spawnMonotonic = None
+        self._failCount = 0
+        self.lastGood = None  # time.monotonic() of the last DATA line
+        self.lastBad = None  # time.monotonic() of the last BAD DATA line
+        self.lastBadMessage = ""
+        self.sensorError = False  # error bit in STAT of the last measurement
+        self.fileName = None
+        self.state = None
+        self._lastHtml = 0.0
+        self._gzipRunning = False
+
+        self.frame = ttk.Frame(parent.mainframe)
+        self.frame.pack(side=tk.BOTTOM, fill=tk.X)
+        self.stateWidget = ttk.Label(self.frame, text="SONIC", background="gray")
+        self.stateWidget.pack(side=tk.LEFT, pady=6, padx=6)
+        self.stateTooltip = ToolTip(self.stateWidget)
+        self.fileVar = tk.StringVar(value="file: -")
+        ttk.Label(self.frame, textvariable=self.fileVar).pack(
+            side=tk.LEFT, pady=6, padx=6
+        )
+        self.dataVar = tk.StringVar(value="last measurement: -")
+        ttk.Label(self.frame, textvariable=self.dataVar).pack(
+            side=tk.LEFT, pady=6, padx=6, fill=tk.X, expand=True
+        )
+
+        self.gzipModule = None
+        if self.config["outdir"]:
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "sonic_gzip_files", os.path.join(SONICDIR, "sonic_gzip_files.py")
+                )
+                self.gzipModule = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(self.gzipModule)
+            except Exception:
+                self.gzipModule = None
+                self.logger.error(
+                    "cannot load sonic_gzip_files.py, no compression", exc_info=True
+                )
+            else:
+                self._after("gzip", SONICGZIPFIRST * 1000, self._startGzip)
+
+        self._spawn()
+        self._after("check", SONICUPDATEINTERVAL * 1000, self._check)
+
+    def _after(self, chain, delay, func, *args):
+        """Tkinter after() that remembers its pending id per chain - see runCpp._after()."""
+        self._afterIds[chain] = self.parent.root.after(delay, func, *args)
+
+    def destroy(self):
+        """Stop the logger process, the after() chains and remove the panel."""
+        self._alive = False
+        for afterId in self._afterIds.values():
+            try:
+                self.parent.root.after_cancel(afterId)
+            except tk.TclError:
+                pass
+        self._afterIds = {}
+        self.stop()
+        self.frame.destroy()
+
+    def stop(self):
+        """
+        Terminate the logger and its comPortSniffer child: both are in their own process
+        group (start_new_session), so the sniffer cannot keep the serial port open.
+        """
+        if self.process is None or self.process.poll() is not None:
+            return
+        self.logger.info("stopping sonic logger")
+        try:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            self.process.wait(timeout=5)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def _spawn(self):
+        """Start the logger and the thread reading its output."""
+        if not self._alive:
+            return
+        command = [
+            sys.executable,
+            "-u",
+            # utcnow() warnings on python >= 3.12 would flood the GUI log
+            "-W",
+            "ignore::DeprecationWarning",
+            os.path.join(SONICDIR, "sonic_serial_datalogger.py"),
+            "--port",
+            str(self.config["port"]),
+            "--tempdir",
+            str(self.config["tempdir"]),
+            "--errorfile",
+            str(self.config["errorfile"]),
+            "--gui",
+        ]
+        self.logger.info("starting sonic logger: %s" % " ".join(command))
+        self._spawnMonotonic = time.monotonic()
+        self.lastGood = None
+        try:
+            self.process = Popen(
+                command, stdout=PIPE, stderr=STDOUT, start_new_session=True
+            )
+        except OSError:
+            self.logger.error("cannot start sonic logger", exc_info=True)
+            self.process = None
+            self._scheduleRespawn()
+            return
+        q = Queue()
+        Thread(target=self._readerThread, args=(self.process, q), daemon=True).start()
+        self._after("read", 100, self._read, q)
+
+    @staticmethod
+    def _readerThread(process, q):
+        """Put every output line of process into q, then None when it closed stdout."""
+        try:
+            with process.stdout as pipe:
+                for line in iter(pipe.readline, b""):
+                    q.put(line)
+        finally:
+            q.put(None)
+
+    def _scheduleRespawn(self):
+        """Respawn with the camera backoff, reset after a run of RETRY_EPISODE_RESET s."""
+        if (
+            self._spawnMonotonic is not None
+            and time.monotonic() - self._spawnMonotonic >= RETRY_EPISODE_RESET
+        ):
+            self._failCount = 0
+        self._failCount += 1
+        delay = RETRY_DELAY_MAX
+        for maxAttempts, tierDelay in RETRY_TIERS:
+            if self._failCount <= maxAttempts:
+                delay = tierDelay
+                break
+        self.logger.warning(
+            "sonic logger stopped (#%d), restart in %.0fs"
+            % (self._failCount, delay / 1000)
+        )
+        self._after("respawn", delay, self._spawn)
+
+    def _read(self, q):
+        """Handle all queued logger output lines on the Tk main thread."""
+        if not self._alive:
+            return
+        for line in iter_except(q.get_nowait, Empty):
+            if line is None:
+                returnCode = self.process.wait()
+                self.logger.warning("sonic logger exited with code %s" % returnCode)
+                self._scheduleRespawn()
+                return
+            self._parse(line.decode("utf-8", errors="replace").rstrip())
+        self._after("read", 100, self._read, q)
+
+    def _parse(self, text):
+        """Update the state from one logger line (see the logger's doc string)."""
+        if not text.strip():
+            return
+        now = time.monotonic()
+        if " DATA: " in text:
+            stamp, data = text.split(" DATA: ", 1)
+            self.lastGood = now
+            display, self.sensorError = parseSonicLine(data)
+            self.dataVar.set("%s UTC: %s" % (stamp, display))
+        elif " FILE: " in text:
+            self.fileName = text.split(" FILE: ", 1)[1].strip()
+            self.fileVar.set("file: %s" % os.path.basename(self.fileName))
+            self.logger.info(text)
+        elif "BAD DATA" in text:
+            self.lastBad = now
+            self.lastBadMessage = text
+            self.logger.warning(text)
+        elif "NO DATA" in text:
+            self.logger.warning(text)
+        else:
+            self.logger.info(text)
+
+    def _check(self):
+        """Colour the SONIC field every SONICUPDATEINTERVAL s, log changes, write sonic.html."""
+        if not self._alive:
+            return
+        try:
+            now = time.monotonic()
+            if self.process is None or self.process.poll() is not None:
+                color, state, reason = "red", "fail", "logger not running"
+            elif self.lastGood is None:
+                if now - self._spawnMonotonic < SONICTIMEOUT:
+                    color, state, reason = "gray", "start", "waiting for data"
+                else:
+                    color, state, reason = (
+                        "red",
+                        "fail",
+                        "no data since start (%ds)" % (now - self._spawnMonotonic),
+                    )
+            elif now - self.lastGood > SONICTIMEOUT:
+                color, state, reason = (
+                    "red",
+                    "fail",
+                    "no data for %ds" % (now - self.lastGood),
+                )
+            elif self.lastBad is not None and now - self.lastBad < SONICTIMEOUT:
+                color, state, reason = (
+                    "red",
+                    "fail",
+                    "bad data %ds ago: %s"
+                    % (now - self.lastBad, self.lastBadMessage[:120]),
+                )
+            elif self.sensorError:
+                color, state, reason = "red", "fail", "sensor reports an error (STAT)"
+            else:
+                color, state, reason = "green", "ok", "receiving data"
+            self.stateWidget.config(background=color)
+            self.stateTooltip.settext("SONIC on %s: %s" % (self.config["port"], reason))
+            changed = state != self.state
+            if changed and self.state is not None:
+                if state == "fail":
+                    self.logger.warning(
+                        "SONIC %s -> %s: %s" % (self.state, state, reason)
+                    )
+                else:
+                    self.logger.info("SONIC %s -> %s: %s" % (self.state, state, reason))
+            self.state = state
+            if changed or time.time() - self._lastHtml > SONICHTMLINTERVAL:
+                self._writeHtml(color, reason)
+        except tk.TclError:
+            return
+        except Exception:
+            self.logger.error("sonic check failed", exc_info=True)
+        self._after("check", SONICUPDATEINTERVAL * 1000, self._check)
+
+    def _writeHtml(self, color, reason):
+        """Write {outdir}/sonic.html, next to status.html/health.html."""
+        self._lastHtml = time.time()
+        outdir = self.parent.configuration.get("outdir")
+        if not outdir:
+            return
+        try:
+            lines = [
+                "sonic, %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+                "state: %s" % reason,
+                self.fileVar.get(),
+                self.dataVar.get(),
+            ]
+            writeHTML("%s/sonic.html" % outdir, "\n".join(lines), color)
+        except Exception as exception:
+            self.logger.warning("cannot write sonic.html: %s" % exception)
+
+    def _startGzip(self):
+        """Start one compression run in a thread, then schedule the next one."""
+        if not self._alive:
+            return
+        if not self._gzipRunning:
+            self._gzipRunning = True
+            skip = [os.path.basename(self.fileName)] if self.fileName else []
+            Thread(target=self._gzipThread, args=(skip,), daemon=True).start()
+        self._after("gzip", SONICGZIPINTERVAL * 1000, self._startGzip)
+
+    def _gzipThread(self, skip):
+        """
+        Gzip every finished hourly file. Runs outside the Tk thread and only uses the
+        (thread-safe) logger. The current file is skipped by name - so no lsof is needed -
+        plus anything modified in the last SONICGZIPMINAGE s, as a safeguard.
+        """
+        try:
+            done = self.gzipModule.compress_files(
+                self.config["tempdir"],
+                self.config["outdir"],
+                skip=skip,
+                minAge=SONICGZIPMINAGE,
+                checkOpen=False,
+                log=self.logger.debug,
+            )
+            if done:
+                self.logger.info("sonic: gzipped %s" % ", ".join(done))
+        except Exception:
+            self.logger.error("sonic compression failed", exc_info=True)
+        finally:
+            self._gzipRunning = False
+
+
 class GUI(object):
     """
     Main GUI class for VISSS data acquisition.
@@ -2161,6 +2579,7 @@ class GUI(object):
         self._triggerInFlight = collections.defaultdict(bool)
         self.root.after(100, self._pollTriggerResults)
 
+        self.sonic = None
         self.configuration = deepcopy(DEFAULTGENERAL)
         self.configuration.update(self.read_settings(self.settings["configFile"]))
         self.buildApps()
@@ -2190,6 +2609,19 @@ class GUI(object):
         # without this the first KeyError landed deep inside runCpp.__init__/_applyConfig with
         # a traceback instead of a message naming the file and the missing key.
         missingKeys = [k for k in REQUIREDCONFIG[sdk] if k not in self.configuration]
+
+        # Sonic panel first: pack() gives space in packing order, so the bottom panel has to
+        # be packed before the camera columns (side=LEFT, full height) take everything.
+        sonicConfig = self.configuration.get("sonic")
+        if sonicConfig is not None:
+            if isinstance(sonicConfig, dict) and sonicConfig.get("port"):
+                self.sonic = SonicLogger(self, sonicConfig)
+            else:
+                message = "Configuration %s: 'sonic' needs a 'port', sonic ignored" % (
+                    self.settings["configFile"]
+                )
+                self.loggerRoot.error(message)
+                messagebox.showerror(title=None, message=message)
         if ("camera" in self.configuration.keys()) and missingKeys:
             message = "Configuration %s cannot be used, missing key(s): %s" % (
                 self.settings["configFile"],
@@ -2317,6 +2749,10 @@ class GUI(object):
 
         if hasattr(self, "autopilotChkBttn"):
             self.autopilotChkBttn.destroy()
+
+        if self.sonic is not None:
+            self.sonic.destroy()
+            self.sonic = None
 
     def getSerialNumbers(self):
         """
@@ -2446,6 +2882,9 @@ class GUI(object):
         for app in self.apps:
             app.writeToStatusFile("terminate, user")
             app.quit()
+        if self.sonic is not None:
+            self.sonic.destroy()
+            self.sonic = None
         self.root.destroy()
 
     def sunIsUp(self):
@@ -2737,7 +3176,8 @@ class GUI(object):
         Update the CAMERA/DHCP/NIC/PTP health fields from /run/visss/health.json (written every 60 s by
         scripts/visss_health.py, run by systemd's visss_health.timer - see that script for the
         exact contract). The file is tiny tmpfs JSON, so reading it on the Tk main thread every
-        10 s is fine. Colour code: green = ok, red = failed, gray = not configured on this
+        10 s is fine. Colour code: green = ok, yellow = warn (e.g. NIC link one standard step
+        below the desired speed), red = failed, gray = not configured on this
         machine (state "na"); a file older than HEALTHMAXAGE means the checker itself stopped
         running (all fields red, "<NAME>: stale"); a missing or unparsable file means no data
         (all fields gray, tooltip "no health data"). Must never raise - a broken health file
@@ -2805,6 +3245,16 @@ class GUI(object):
                         message,
                     )
                     htmlColor = "red"
+                elif state == "warn":
+                    states[check] = (
+                        "yellow",
+                        text,
+                        "%s: %s" % (label, message),
+                        "warn",
+                        message,
+                    )
+                    if htmlColor != "red":
+                        htmlColor = "yellow"
                 elif state == "ok":
                     states[check] = (
                         "green",
@@ -2832,7 +3282,7 @@ class GUI(object):
     def _logHealthChange(self, check, newState, message):
         """
         Log a health check's state change (compared with the previous poll): warning when it
-        failed, info otherwise, always including the full message.
+        failed or only warned, info otherwise, always including the full message.
         """
         oldState = self.healthStates.get(check)
         if oldState == newState:
@@ -2843,7 +3293,7 @@ class GUI(object):
             newState,
             message,
         )
-        if newState == "fail":
+        if newState in ("fail", "warn"):
             self.loggerRoot.warning(text)
         else:
             self.loggerRoot.info(text)

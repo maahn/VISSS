@@ -249,8 +249,9 @@ void storage_worker_cv::open_files(unsigned long timestamp, cv::Size imgSize)
       // Set pipe to 128MB. If this returns < 0, check errno.
       if (fcntl(fd, F_SETPIPE_SZ, 134217728) < 0)
       {
-        PrintThread{} << "ERROR-" << id_ << " | " << get_timestamp() << " | Could "
-                      << "not set pipe size" << std::endl;
+        PrintThread{} << "ERROR-" << id_ << " | " << get_timestamp()
+                      << " | Could not set pipe size: " << strerror(errno)
+                      << std::endl;
         global_error = true;
       }
     }

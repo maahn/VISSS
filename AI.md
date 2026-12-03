@@ -95,8 +95,9 @@ per-frame storage loop.
 `launch_visss_data_acquisition.py` is a Tkinter GUI (`runCpp` class per configured camera) that
 turns a YAML camera config (from the sibling `VISSS_configuration` repo) into
 `--UPPERCASE=value` args for `launch_visss_data_acquisition.sh`, which translates those into the
-binary's actual short flags and then **loops forever, restarting the binary 5s after any
-non-zero exit**. Consequences worth knowing:
+binary's actual short flags and then **loops forever, restarting the binary after any non-zero
+exit with an escalating backoff (5s for the first 10 attempts, then 10s/30s/60s tiers, reset
+whenever a run lasted ≥300s, i.e. the camera was actually back)**. Consequences worth knowing:
 - Any crash is self-healing at the process level, which is why crash *frequency*/root cause
   matters more than any single crash being fatal.
 - Every (re)start resets the C++ side's frame-ID tracking, so a "missed frames between 0 and N"
@@ -109,8 +110,11 @@ non-zero exit**. Consequences worth knowing:
 
 ### Other components (independent of the camera pipeline)
 
-- `sonic/` — serial datalogger + gzip cron job for a separate "Sonic" sensor; unrelated to the
-  camera/GenICam code path.
+- `sonic/` — serial datalogger + gzip script for a separate "Sonic" sensor; unrelated to the
+  camera/GenICam code path. With a `sonic:` block in the deployment YAML the GUI's `SonicLogger`
+  runs the logger as a subprocess (parses its `FILE:`/`DATA:`/`BAD DATA`/`NO DATA` lines, keep
+  that output format), shows the bottom SONIC panel and gzips finished hourly files every hour
+  via `sonic_gzip_files.compress_files()`. At most one sonic per instrument.
 - `sync/rsync.py` — simple recent-days rsync-style archival script.
 - `scripts/services/*` — systemd units for PTP, NIC tuning, and periodic link-speed checks.
 - `install_commands_*.{txt,md}` — per-OS-version deployment runbooks (Ubuntu 18.04/20.04, Debian

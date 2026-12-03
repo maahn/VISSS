@@ -192,6 +192,22 @@ class CombineCheckTest(unittest.TestCase):
         self.assertEqual(combined["message"], "nothing to check")
         self.assertEqual((combined["ok"], combined["total"]), (0, 0))
 
+    def test_warn_beats_ok_but_not_fail(self):
+        combined = visss_health.combine_check(
+            [self.detail("a", "warn", "one step down"), self.detail("b", "ok", "fine")]
+        )
+        self.assertEqual(combined["state"], "warn")
+        self.assertEqual(combined["message"], "a: one step down")
+        self.assertEqual((combined["ok"], combined["total"]), (1, 2))
+        combined = visss_health.combine_check(
+            [
+                self.detail("a", "warn", "one step down"),
+                self.detail("b", "fail", "down"),
+            ]
+        )
+        self.assertEqual(combined["state"], "fail")
+        self.assertEqual((combined["ok"], combined["total"]), (0, 2))
+
     def test_na_details_are_not_counted(self):
         combined = visss_health.combine_check(
             [self.detail("a", "ok", "fine"), self.detail("b", "na", "not configured")]
@@ -222,7 +238,7 @@ class BuildResultTest(unittest.TestCase):
             ),
         ]
         result = visss_health.build_result(123.0, details)
-        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["version"], visss_health.HEALTH_VERSION)
         self.assertEqual(result["timestamp"], 123.0)
         self.assertEqual(result["checks"]["dhcp"]["state"], "ok")
         self.assertEqual(result["checks"]["nic_speed"]["state"], "fail")
@@ -438,6 +454,28 @@ class CheckNicSpeedTest(unittest.TestCase):
             combined["message"], "visss2_leader (enp4s0): 1000 Mb/s, expected 5000"
         )
 
+    def test_one_step_below_warns_with_the_contract_message(self):
+        cameras = [{"name": "visss3_leader", "interface": "enp4s0", "nicSpeed": 5000}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "2500")})
+        self.assertEqual([detail["state"] for detail in details], ["warn"])
+        combined = visss_health.combine_check(details)
+        self.assertEqual(combined["state"], "warn")
+        self.assertEqual(
+            combined["message"],
+            "visss3_leader (enp4s0): 2500 Mb/s, expected 5000 (one step down)",
+        )
+
+    def test_one_step_below_a_lower_expected_speed_also_warns(self):
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 2500}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "1000")})
+        self.assertEqual(details[0]["state"], "warn")
+        self.assertEqual(details[0]["message"], "1000 Mb/s, expected 2500 (one step down)")
+
+    def test_non_standard_expected_speed_has_no_warn_step(self):
+        cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 100}]
+        details = self._with_sysfs(cameras, {"enp4s0": ("up", "10")})
+        self.assertEqual(details[0]["state"], "fail")
+
     def test_down_nic_fails(self):
         cameras = [{"name": "a", "interface": "enp4s0", "nicSpeed": 5000}]
         details = self._with_sysfs(cameras, {"enp4s0": ("down", "-1")})
@@ -634,6 +672,71 @@ class CheckCameraTest(unittest.TestCase):
             details = visss_health.check_camera(cameras, "/nonexistent.env")
         fake_discover.assert_called_once_with("enp4s0")
         self.assertEqual([d["state"] for d in details], ["ok", "fail"])
+
+    def test_swapped_cables_warn_instead_of_fail(self):
+        leader = visss_health.parse_discovery_ack(make_discovery_ack())
+        follower = visss_health.parse_discovery_ack(
+            make_discovery_ack(serial="S7654321", ip="192.168.200.10")
+        )
+        cameras = [
+            {"name": "leader", "interface": "enp4s0", "serialnumber": "S1234567"},
+            {"name": "follower", "interface": "enp4s1", "serialnumber": "S7654321"},
+        ]
+        discoveries = {
+            # Cables swapped: each camera answers on the other's NIC.
+            "enp4s0": [follower],
+            "enp4s1": [leader],
+        }
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value="up"
+        ), mock.patch.object(
+            visss_health, "resolve_interface", side_effect=lambda v, e: v
+        ), mock.patch.object(
+            visss_health,
+            "run_cmd",
+            side_effect=lambda cmd: (
+                (0, "inet 192.168.100.1/24", "")
+                if cmd[-1] == "enp4s0"
+                else (0, "inet 192.168.200.1/24", "")
+            ),
+        ), mock.patch.object(
+            visss_health,
+            "discover_cameras",
+            side_effect=lambda nic: (discoveries[nic], None),
+        ):
+            details = visss_health.check_camera(cameras, "/nonexistent.env")
+        self.assertEqual([d["state"] for d in details], ["warn", "warn"])
+        self.assertIn("found on enp4s1", details[0]["message"])
+        self.assertIn("found on enp4s0", details[1]["message"])
+        self.assertIn("recording is not affected", details[0]["message"])
+
+    def test_camera_seen_nowhere_still_fails(self):
+        leader = visss_health.parse_discovery_ack(make_discovery_ack())
+        cameras = [
+            {"name": "leader", "interface": "enp4s0", "serialnumber": "S1234567"},
+            {"name": "follower", "interface": "enp4s1", "serialnumber": "S7654321"},
+        ]
+        discoveries = {"enp4s0": [leader], "enp4s1": []}
+        with mock.patch.object(
+            visss_health, "read_sysfs", return_value="up"
+        ), mock.patch.object(
+            visss_health, "resolve_interface", side_effect=lambda v, e: v
+        ), mock.patch.object(
+            visss_health,
+            "run_cmd",
+            side_effect=lambda cmd: (
+                (0, "inet 192.168.100.1/24", "")
+                if cmd[-1] == "enp4s0"
+                else (0, "inet 192.168.200.1/24", "")
+            ),
+        ), mock.patch.object(
+            visss_health,
+            "discover_cameras",
+            side_effect=lambda nic: (discoveries[nic], None),
+        ):
+            details = visss_health.check_camera(cameras, "/nonexistent.env")
+        self.assertEqual([d["state"] for d in details], ["ok", "fail"])
+        self.assertIn("no camera answered", details[1]["message"])
 
 
 class LoadCameraEntriesTest(unittest.TestCase):

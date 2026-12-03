@@ -1252,7 +1252,65 @@ int main(int argc, char *argv[])
 
   //====================================================================
   // Open the camera.
-  status = GevOpenCameraBySN(const_cast<char *>(camSerial.c_str()), GevExclusiveMode, &handle);
+  // List all GigE cameras on all networks and pick ours by exact serial match.
+  // GevOpenCameraBySN can pick a foreign camera when other GigE devices (e.g.
+  // with an empty serial number) are on the same network.
+  const int maxListedCameras = 64;
+  GEV_CAMERA_INFO cameraList[maxListedCameras] = {0};
+  int numCameras = 0;
+  int camIndex = -1;
+  status = GevGetCameraList(cameraList, maxListedCameras, &numCameras);
+  if (status == GEVLIB_OK)
+  {
+    if (numCameras > maxListedCameras)
+    {
+      numCameras = maxListedCameras;
+    }
+    std::cout << "INFO | " << get_timestamp() << " | " << numCameras
+              << " GigE camera(s) found" << std::endl;
+    for (int c = 0; c < numCameras; c++)
+    {
+      const GEV_CAMERA_INFO &info = cameraList[c];
+      const UINT32 ip = info.ipAddr;
+      std::cout << "INFO | " << get_timestamp() << " | Camera " << c
+                << ": serial='" << info.serial << "' model='" << info.model
+                << "' manufacturer='" << info.manufacturer << "' IP="
+                << ((ip >> 24) & 0xff) << "." << ((ip >> 16) & 0xff) << "."
+                << ((ip >> 8) & 0xff) << "." << (ip & 0xff) << std::endl;
+      if (info.serial[0] != '\0' && camSerial == info.serial)
+      {
+        if (camIndex < 0)
+        {
+          camIndex = c;
+        }
+        else
+        {
+          std::cerr << "WARNING | " << get_timestamp()
+                    << " | Serial " << camSerial
+                    << " found more than once, using camera " << camIndex
+                    << std::endl;
+        }
+      }
+    }
+    if (camIndex >= 0)
+    {
+      std::cout << "INFO | " << get_timestamp() << " | Opening camera "
+                << camIndex << " with serial " << camSerial << std::endl;
+      status = GevOpenCamera(&cameraList[camIndex], GevExclusiveMode, &handle);
+    }
+    else
+    {
+      std::cerr << "FATAL ERROR | " << get_timestamp()
+                << " | No camera with serial " << camSerial << " found"
+                << std::endl;
+      status = GEVLIB_ERROR_NO_CAMERA;
+    }
+  }
+  else
+  {
+    std::cerr << "FATAL ERROR | " << get_timestamp()
+              << " | Error " << status << " listing GigE cameras" << std::endl;
+  }
   if (status == 0)
   {
     //===================================================================
