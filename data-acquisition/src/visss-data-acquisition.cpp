@@ -1578,6 +1578,14 @@ int main(int argc, char *argv[])
       camOptions.streamNumFramesBuffered = 200; // Buffer frames internally.
       camOptions.streamMemoryLimitMax =
           50 * 8 * 2064 * 1544; // Adjust packet memory buffering limit.
+      // Stream with 9000-byte GVSP packets (jumbo frames) instead of the
+      // 1500-byte default. launch_visss_data_acquisition.sh raises the NIC MTU
+      // to 9216 via scripts/gev_nettweak before starting this program, and
+      // 9000 also stays below the camera's own maximum (9152 for the Genie
+      // Nano), so packets arrive unfragmented. Roughly 6x fewer packets per
+      // frame means far less per-packet CPU load in the NIC interrupt and
+      // packet server threads.
+      camOptions.streamPktSize = 9000; // Adjust the GVSP packet size.
 
 #if TUNE_STREAMING_THREADS
       // Some tuning can be done here. (see the manual)
@@ -1601,6 +1609,9 @@ int main(int argc, char *argv[])
       PrintThread{} << "INFO | " << get_timestamp()
                     << " | Set CPU affinity for serverThread"
                     << " to CPU " << cpu_server << std::endl;
+      PrintThread{} << "INFO | " << get_timestamp()
+                    << " | Set GVSP max packet size to "
+                    << camOptions.streamPktSize << " bytes" << std::endl;
 
       std::cout << "DEBUG | " << get_timestamp() << "| "
                 << "Configuring Camera " << std::endl;
