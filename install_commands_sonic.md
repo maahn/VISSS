@@ -54,17 +54,3 @@
      outdir: /data/sail/sonic     # optional, gzip target; omit to not compress
    ```
    There is only one sonic per instrument, however many cameras there are.
-
-## Standalone use (without the GUI)
-
-Both scripts still work on their own:
-```bash
-python3 /home/visss/VISSS/sonic/sonic_serial_datalogger.py --port /dev/ttyUSB0
-python3 /home/visss/VISSS/sonic/sonic_gzip_files.py /data/sail/sonic
-```
-To compress without the GUI, use a cron job:
-```bash
-crontab -e
-# Add this line:
-2 1 * * * python3 /home/visss/VISSS/sonic/sonic_gzip_files.py /data/sail/sonic
-```
