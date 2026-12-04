@@ -28,7 +28,7 @@ from itertools import islice
 from pathlib import Path
 from queue import Empty, Queue
 from socket import gethostname, timeout
-from subprocess import PIPE, STDOUT, Popen
+from subprocess import DEVNULL, PIPE, STDOUT, Popen, run
 from textwrap import dedent
 from threading import Thread
 from tkinter import filedialog, messagebox, ttk
@@ -97,6 +97,10 @@ LOGFORMAT = "%(asctime)s: %(levelname)s: %(name)s:%(message)s"
 # means the checker itself stopped running.
 HEALTHFILE = "/run/visss/health.json"
 HEALTHMAXAGE = 180
+# Seconds between whole-screen screenshots published as {outdir}/{hostname}_screenshot.png (see
+# GUI._takeScreenshot). One file, atomically overwritten, so a remote reader always sees a
+# complete image at a stable path and disk usage stays constant.
+SCREENSHOTINTERVAL = 60
 # check key in health.json -> short label shown in the config frame; packed side=tk.RIGHT in
 # reversed order so they read "CAMERA DHCP NIC SPEED PTP" left to right.
 HEALTHLABELS = (
@@ -2571,6 +2575,10 @@ class GUI(object):
             self.healthTooltips[check] = ToolTip(widget)
         self.root.after(1000, self._pollHealth)
 
+        # Whole-screen screenshot chain (see _takeScreenshot): like _pollHealth, started once and
+        # running for the life of the GUI, independent of buildApps()/destroyApps() cycles.
+        self.root.after(1000, self._takeScreenshot)
+
         self.autopilot = tk.IntVar()
         self.apps = []
         self.triggerWidgets = []
@@ -3173,6 +3181,76 @@ class GUI(object):
         for result in iter_except(self._triggerResultQueue.get_nowait, Empty):
             self._applyTriggerResult(result)
         self.root.after(100, self._pollTriggerResults)
+
+    def _takeScreenshot(self):
+        """
+        Write a screenshot of the whole screen to {outdir}/{hostname}_screenshot.png every
+        SCREENSHOTINTERVAL seconds - a stable path showing what the operator sees (launcher GUI,
+        live image window, terminal), for remote inspection of the instrument PC. The hostname
+        prefix follows the naming of the data files, so leader and follower screenshots stay
+        distinguishable when both outdirs are viewed side by side.
+
+        Started once from __init__ and runs for the life of the GUI, independent of
+        buildApps()/destroyApps() cycles, like _pollHealth/_pollTriggerResults.
+
+        ffmpeg x11grab does the capture: ffmpeg is already required by the C++ recorders, so no
+        new package. The image is published atomically (ffmpeg writes a hidden tmp file, then
+        os.replace()) so a reader never sees a half-written image.
+
+        Deliberately silent: success and failure alike never log - the GUI log would fill up with
+        a line per interval. No display (SSH session, X server gone), no deployment YAML loaded,
+        ffmpeg failing: skip this round and try again at the next tick; never raise, never take
+        the GUI down.
+        """
+        try:
+            self._takeScreenshotInner()
+        except tk.TclError:
+            # The window is going away - stop polling instead of rescheduling on a dead root.
+            return
+        except Exception:
+            # Never take the GUI down over a screenshot - and stay silent (see docstring).
+            pass
+        self.root.after(SCREENSHOTINTERVAL * 1000, self._takeScreenshot)
+
+    def _takeScreenshotInner(self):
+        """
+        One screenshot round: grab the whole X screen with ffmpeg x11grab and atomically publish
+        {outdir}/{hostname}_screenshot.png. Returns without doing anything when there is nothing
+        to do yet (no display, no outdir); every failure is deliberately silent - see
+        _takeScreenshot().
+        """
+        outdir = self.configuration.get("outdir")
+        display = os.environ.get("DISPLAY")
+        if not outdir or not display:
+            return
+        tmpFile = "%s/.%s_screenshot.tmp.png" % (outdir, self.hostname)
+        capture = run(
+            [
+                "ffmpeg",
+                "-loglevel", "error",
+                "-f", "x11grab",
+                "-video_size",
+                "%dx%d"
+                % (self.root.winfo_screenwidth(), self.root.winfo_screenheight()),
+                "-i", display,
+                "-frames:v", "1",
+                "-y",
+                tmpFile,
+            ],
+            stdin=DEVNULL,
+            stdout=DEVNULL,
+            stderr=DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if capture.returncode == 0 and os.path.isfile(tmpFile):
+            os.replace(tmpFile, "%s/%s_screenshot.png" % (outdir, self.hostname))
+        else:
+            # Failed or killed mid-write (timeout): never publish a partial image.
+            try:
+                os.remove(tmpFile)
+            except OSError:
+                pass
 
     def _pollHealth(self):
         """
