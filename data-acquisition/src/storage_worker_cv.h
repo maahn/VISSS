@@ -528,7 +528,7 @@ void storage_worker_cv::run()
     try
     {
       cv::namedWindow("VISSS Live Image | " + name + " | " + std::to_string(id_),
-                      cv::WINDOW_AUTOSIZE | cv ::WINDOW_KEEPRATIO);
+                      cv::WINDOW_AUTOSIZE | cv::WINDOW_KEEPRATIO | cv::WINDOW_GUI_NORMAL);
     }
     catch (const cv::Exception &e)
     {
